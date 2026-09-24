@@ -75,7 +75,7 @@ def run_tests():
     # ── Test 1: Start OSPClient ──────────────────────────────────────────
     print("1. Starting OSP service...")
     try:
-        from osp_client.py import OSPClient   # works when run from osp_service dir
+        from osp_client import OSPClient   # works when run from osp_service dir
         client = OSPClient(port=8000)
         ok("plumber.R started and /health responded")
     except ImportError:
