@@ -153,6 +153,10 @@ def run_tests():
          f"fold = {pred_auc / ref['auc']:.2f}")
     if pred_half:
         info(f"Pred t½   = {pred_half:.2f} h")
+        for w in result.get("warnings", []):
+                info(f"[BRIDGE] {w}")
+
+    
 
     cmax_fold = pred_cmax / ref["cmax"] if ref["cmax"] > 0 else float("inf")
     auc_fold  = pred_auc  / ref["auc"]  if ref["auc"]  > 0 else float("inf")
