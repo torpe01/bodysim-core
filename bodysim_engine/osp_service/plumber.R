@@ -5,11 +5,26 @@
 # structural template; all compound parameters are overwritten at
 # runtime from the JSON request body produced by admet.py.
 #
+# ── CHANGE LOG (this revision) ────────────────────────────────────────────
+#  - FIX: dose_mg was parsed but never applied to the simulation — every
+#    run used the template's built-in dose. Now discovered + applied via
+#    getAllParametersMatching() rather than a hardcoded path, since the
+#    exact path can vary by template/route.
+#  - FIX: CLint / CLrenal / ka / F were computed by admet.py but never
+#    sent to R at all. osp_client.py now sends them; this file attempts
+#    to map them onto the template via pattern search, and — critically —
+#    returns an explicit "warnings" array in the response when a mapping
+#    can't be found, instead of silently ignoring the value like before.
+#  - NEW: GET /params — lists every parameter path in the loaded template
+#    matching a keyword (Dose, clearance, CYP, etc.) so the exact paths
+#    for THIS template can be confirmed instead of guessed.
+#
 # Start the service:
 #   Rscript -e "pr <- plumber::plumb('osp_service/plumber.R'); pr$run(port=8000, host='0.0.0.0')"
 #
-# POST /simulate   — run simulation, return C(t) + NCA metrics
+# POST /simulate   — run simulation, return C(t) + NCA metrics + warnings
 # GET  /health     — confirm service is alive
+# GET  /params?keyword=Dose — list matching parameter paths in the template
 
 library(plumber)
 library(ospsuite)
@@ -36,23 +51,22 @@ min_to_h <- function(x) x / 60.0
 umol_to_mgl <- function(x, mw_g_per_mol) x * mw_g_per_mol / 1000.0
 
 # MW: g/mol → kg/µmol (OSP internal unit)
-# 1 g/mol = 1e-3 kg / 1e6 µmol = 1e-9 kg/µmol
 mw_to_osp <- function(mw_g_per_mol) mw_g_per_mol * 1e-9
 
 # Peff: cm/s → dm/min (OSP internal unit for intestinal permeability)
-# 1 cm/s = 0.1 dm/s = 0.1 × 60 dm/min = 6 dm/min
 peff_to_osp <- function(peff_cms) peff_cms * 6.0
+
+# mg -> µmol amount, using MW [g/mol]. µmol = (mg / MW[g/mol]) * 1000
+mg_to_umol <- function(mg, mw_g_per_mol) (mg / mw_g_per_mol) * 1000.0
 
 # ── NCA helpers ─────────────────────────────────────────────────────────────
 
-# Trapezoidal AUC
 trap_auc <- function(t, c) {
   n <- length(t)
   if (n < 2) return(0.0)
   sum(diff(t) * (head(c, -1) + tail(c, -1)) / 2.0, na.rm = TRUE)
 }
 
-# Log-linear terminal half-life using last 30% of profile
 terminal_thalf <- function(t_h, c_mgl) {
   n   <- length(t_h)
   idx <- seq(max(1L, as.integer(0.7 * n)), n)
@@ -64,6 +78,20 @@ terminal_thalf <- function(t_h, c_mgl) {
   k <- coef(fit)[["t_s"]]
   if (is.na(k) || k >= 0) return(NA_real_)
   -log(2) / k
+}
+
+# ── Parameter discovery helper ───────────────────────────────────────────────
+# Tries several wildcard patterns and returns the first non-empty match.
+# Never throws — returns an empty list if nothing matches any pattern.
+find_params <- function(sim, patterns) {
+  for (pat in patterns) {
+    found <- tryCatch(
+      getAllParametersMatching(pat, sim),
+      error = function(e) list()
+    )
+    if (length(found) > 0) return(found)
+  }
+  list()
 }
 
 # ── Plumber API ──────────────────────────────────────────────────────────────
@@ -82,28 +110,349 @@ function() {
   )
 }
 
+#* Diagnostic — list parameter paths in the template matching a keyword.
+#* Use this to find the REAL dose / clearance / absorption paths for
+#* Aciclovir.pkml instead of guessing. Examples:
+#*   GET /params?keyword=Dose
+#*   GET /params?keyword=Clearance
+#*   GET /params?keyword=CYP
+#*   GET /params?keyword=Application
+#* @get /params
+function(keyword = "Dose") {
+  sim <- loadSimulation(PKML_TEMPLATE, loadFromCache = FALSE)
+  # NOTE: ospsuite-R wildcard syntax requires "**" to occupy its own
+  # path segment (between "|" separators) to mean "any depth". Gluing
+  # it directly onto text (e.g. "**Dose**") is invalid and matches
+  # nothing. Correct form: "**|*keyword*"
+  matches <- tryCatch(
+    getAllParametersMatching(paste0("**|*", keyword, "*"), sim),
+    error = function(e) list()
+  )
+  list(
+    keyword = jsonlite::unbox(keyword),
+    count   = jsonlite::unbox(length(matches)),
+    paths   = if (length(matches) > 0) {
+      vapply(matches, function(p) p$path, character(1))
+    } else {
+      list()
+    }
+  )
+}
+
+#* Diagnostic — READ-ONLY probe of specific clearance/absorption
+#* parameters. Loads the template, reads current value + unit for each
+#* candidate path, and changes NOTHING (no setParameterValues, no
+#* runSimulations). Safe to call any number of times.
+#* @get /probe-clearance
+function() {
+  sim <- loadSimulation(PKML_TEMPLATE, loadFromCache = FALSE)
+
+  candidates <- c(
+    hepatic_specific_clearance = "Aciclovir-Total Hepatic Clearance-Test|Specific clearance",
+    hepatic_plasma_clearance   = "Aciclovir-Total Hepatic Clearance-Test|Plasma clearance",
+    renal_gfr_fraction         = "Neighborhoods|Kidney_pls_Kidney_ur|Aciclovir|Glomerular Filtration-GFR-Aciclovir|GFR fraction",
+    kidney_gfr                 = "Organism|Kidney|GFR",
+    kidney_gfr_specific        = "Organism|Kidney|GFR (specific)"
+  )
+
+  results <- list()
+  for (label in names(candidates)) {
+    path <- candidates[[label]]
+    p <- tryCatch(getParameter(path, sim), error = function(e) NULL)
+    if (is.null(p)) {
+      results[[label]] <- list(
+        path   = jsonlite::unbox(path),
+        found  = jsonlite::unbox(FALSE)
+      )
+    } else {
+      val  <- tryCatch(p$value, error = function(e) NA)
+      unit <- tryCatch(p$unit,  error = function(e) NA_character_)
+      results[[label]] <- list(
+        path          = jsonlite::unbox(path),
+        found         = jsonlite::unbox(TRUE),
+        current_value = jsonlite::unbox(val),
+        unit          = jsonlite::unbox(if (is.na(unit)) "UNKNOWN" else unit)
+      )
+    }
+  }
+  results
+}
+
+#* Diagnostic — ONE-TIME CALIBRATION probe for hepatic clearance.
+#* Sets "Specific clearance" [1/min] to a known test value, then reads
+#* back the resulting "Plasma clearance" [L/min/kg] to derive the
+#* conversion factor between the two. Sets one parameter on a freshly
+#* loaded, throwaway simulation object — does NOT run a simulation, and
+#* does NOT affect /simulate (which loads its own fresh copy each call).
+#* @get /calibrate-hepatic-clearance
+function(test_value = 1.0) {
+  test_value <- as.numeric(test_value)
+  sim <- loadSimulation(PKML_TEMPLATE, loadFromCache = FALSE)
+
+  specific_path <- "Aciclovir-Total Hepatic Clearance-Test|Specific clearance"
+  plasma_path   <- "Aciclovir-Total Hepatic Clearance-Test|Plasma clearance"
+
+  specific_param <- tryCatch(getParameter(specific_path, sim), error = function(e) NULL)
+  if (is.null(specific_param)) {
+    return(list(error = jsonlite::unbox(paste0("Path not found: ", specific_path))))
+  }
+
+  before_plasma <- tryCatch(getParameter(plasma_path, sim)$value, error = function(e) NA)
+
+  tryCatch(
+    setParameterValues(parameters = list(specific_param), values = test_value),
+    error = function(e) {
+      return(list(error = jsonlite::unbox(paste0("Could not set specific clearance: ", e$message))))
+    }
+  )
+
+  # Re-fetch — formula-driven params should recompute from the new dependency.
+  after_param <- tryCatch(getParameter(plasma_path, sim), error = function(e) NULL)
+  after_plasma <- if (!is.null(after_param)) after_param$value else NA
+
+  list(
+    specific_clearance_set    = jsonlite::unbox(test_value),
+    specific_clearance_unit   = jsonlite::unbox("1/min"),
+    plasma_clearance_before   = jsonlite::unbox(before_plasma),
+    plasma_clearance_after    = jsonlite::unbox(after_plasma),
+    plasma_clearance_unit     = jsonlite::unbox("l/min/kg"),
+    derived_ratio_after_over_set = jsonlite::unbox(
+      if (!is.na(after_plasma) && test_value != 0) after_plasma / test_value else NA
+    ),
+    note = jsonlite::unbox(paste0(
+      "If plasma_clearance_after changed from before and scales with ",
+      "specific_clearance_set, the ratio above is your conversion factor ",
+      "(per kg body weight, since unit is l/min/kg). Call this endpoint ",
+      "again with a different test_value (e.g. ?test_value=2.0) to confirm ",
+      "the relationship is linear before trusting the ratio."
+    ))
+  )
+}
+
+#* Diagnostic — ELIMINATION PROBE (structure + functional clearance test).
+#* Part A (read-only): lists every clearance-related parameter in the
+#*   template with value, unit, and whether it is a formula (and the formula
+#*   text), plus all top-level containers so hidden elimination processes
+#*   show up.
+#* Part B (functional): runs the UNMODIFIED template drug (Aciclovir, its own
+#*   built-in IV dose) several times on fresh throwaway simulations, changing
+#*   one clearance parameter per run, and measures total clearance as
+#*   CL = Dose / AUCinf. This is ground truth for what each parameter
+#*   actually does inside the ODEs. Does NOT touch /simulate.
+#* @get /probe-elimination
+function(hep_values = "0.001,0.01,0.1", plasma_cl_value = 0.001) {
+  hep_values      <- as.numeric(strsplit(as.character(hep_values), ",")[[1]])
+  plasma_cl_value <- as.numeric(plasma_cl_value)
+
+  GFR_FRAC_PATH  <- "Neighborhoods|Kidney_pls_Kidney_ur|Aciclovir|Glomerular Filtration-GFR-Aciclovir|GFR fraction"
+  SPEC_CL_PATH   <- "Aciclovir-Total Hepatic Clearance-Test|Specific clearance"
+  PLASMA_CL_PATH <- "Aciclovir-Total Hepatic Clearance-Test|Plasma clearance"
+  DOSE_PATH      <- "Events|IV 250mg 10min|Application_1|ProtocolSchemaItem|Dose"
+
+  s1 <- function(x, na = NA) {
+    if (is.null(x) || length(x) == 0) na else x[[1]]
+  }
+  describe_param <- function(p) {
+    list(
+      path       = jsonlite::unbox(p$path),
+      value      = jsonlite::unbox(s1(tryCatch(p$value, error = function(e) NA))),
+      unit       = jsonlite::unbox(s1(tryCatch(p$unit, error = function(e) NA), NA_character_)),
+      is_formula = jsonlite::unbox(s1(tryCatch(p$isFormula, error = function(e) NA))),
+      formula    = jsonlite::unbox(s1(tryCatch(p$formulaString, error = function(e) NA), NA_character_))
+    )
+  }
+
+  # ── Part A: structure ──────────────────────────────────────────────
+  sim0 <- loadSimulation(PKML_TEMPLATE, loadFromCache = FALSE)
+
+  top_containers <- tryCatch(
+    vapply(getAllContainersMatching("*", sim0), function(c) c$path, character(1)),
+    error = function(e) paste("ERROR:", e$message)
+  )
+
+  keywords <- c("Clearance", "clearance", "GFR", "ecretion", "Vmax", "kcat")
+  seen <- character(0); params_out <- list()
+  for (kw in keywords) {
+    found <- tryCatch(getAllParametersMatching(paste0("**|*", kw, "*"), sim0),
+                      error = function(e) list())
+    for (p in found) {
+      if (!(p$path %in% seen)) {
+        seen <- c(seen, p$path)
+        params_out[[length(params_out) + 1]] <- describe_param(p)
+      }
+    }
+  }
+
+  body_weight <- s1(tryCatch(getParameter("Organism|Weight", sim0)$value, error = function(e) NA))
+  fup_val     <- s1(tryCatch(getParameter(paste0(DRUG_PREFIX, "Fraction unbound (plasma, reference value)"), sim0)$value, error = function(e) NA))
+  gfr_val     <- s1(tryCatch(getParameter("Organism|Kidney|GFR", sim0)$value, error = function(e) NA))
+
+  # ── Part B: functional clearance runs ─────────────────────────────
+  # mods: named list path -> value, applied to a fresh sim before running.
+  run_cl <- function(label, mods) {
+    out <- tryCatch({
+      sim <- loadSimulation(PKML_TEMPLATE, loadFromCache = FALSE)
+      for (path in names(mods)) {
+        setParameterValues(parameters = list(getParameter(path, sim)), values = mods[[path]])
+      }
+      # Read back what the hepatic parameters look like AFTER the mods
+      # (shows whether setting Plasma clearance recomputes Specific clearance).
+      spec_after   <- s1(tryCatch(getParameter(SPEC_CL_PATH, sim)$value,   error = function(e) NA))
+      plasma_after <- s1(tryCatch(getParameter(PLASMA_CL_PATH, sim)$value, error = function(e) NA))
+
+      dose_kg  <- getParameter(DOSE_PATH, sim)$value
+      mw_kg_umol <- getParameter(paste0(DRUG_PREFIX, "Molecular weight"), sim)$value
+      dose_umol  <- dose_kg / mw_kg_umol
+
+      clearOutputs(sim)
+      addOutputs(quantitiesOrPaths = PLASMA_PATH, simulation = sim)
+      res <- runSimulations(simulations = sim)[[1]]
+      raw <- getOutputValues(simulationResults = res, quantitiesOrPaths = PLASMA_PATH)
+      t_min <- raw$data$Time
+      c_um  <- raw$data[[PLASMA_PATH]]           # µmol/L
+
+      auc_last <- trap_auc(t_min, c_um)           # µmol·min/L
+      thalf_h  <- terminal_thalf(t_min / 60, c_um)
+      lambda_min <- if (!is.na(thalf_h)) log(2) / (thalf_h * 60) else NA
+      c_last   <- tail(c_um, 1)
+      auc_inf  <- if (!is.na(lambda_min)) auc_last + c_last / lambda_min else NA
+      cl_l_h   <- if (!is.na(auc_inf) && auc_inf > 0) dose_umol / auc_inf * 60 else NA
+
+      list(
+        label                  = jsonlite::unbox(label),
+        mods                   = lapply(mods, jsonlite::unbox),
+        specific_cl_after_mods = jsonlite::unbox(spec_after),
+        plasma_cl_after_mods   = jsonlite::unbox(plasma_after),
+        dose_mg                = jsonlite::unbox(dose_kg * 1e6),
+        auc_last_umol_min_l    = jsonlite::unbox(auc_last),
+        pct_auc_extrapolated   = jsonlite::unbox(if (!is.na(auc_inf)) 100 * (auc_inf - auc_last) / auc_inf else NA),
+        t_half_h               = jsonlite::unbox(thalf_h),
+        total_cl_l_h           = jsonlite::unbox(cl_l_h)
+      )
+    }, error = function(e) {
+      list(label = jsonlite::unbox(label), error = jsonlite::unbox(e$message))
+    })
+    out
+  }
+
+  runs <- list()
+  runs[[length(runs) + 1]] <- run_cl("baseline (template as-is)", list())
+  runs[[length(runs) + 1]] <- run_cl("GFR fraction = 0",   setNames(list(0),   GFR_FRAC_PATH))
+  runs[[length(runs) + 1]] <- run_cl("GFR fraction = 0.5", setNames(list(0.5), GFR_FRAC_PATH))
+  for (hv in hep_values) {
+    runs[[length(runs) + 1]] <- run_cl(
+      paste0("GFR fraction = 0 + Specific clearance = ", hv, " 1/min"),
+      setNames(list(0, hv), c(GFR_FRAC_PATH, SPEC_CL_PATH))
+    )
+  }
+  runs[[length(runs) + 1]] <- run_cl(
+    paste0("GFR fraction = 0 + Plasma clearance = ", plasma_cl_value, " l/min/kg"),
+    setNames(list(0, plasma_cl_value), c(GFR_FRAC_PATH, PLASMA_CL_PATH))
+  )
+
+  list(
+    template_body_weight_kg = jsonlite::unbox(body_weight),
+    template_fup            = jsonlite::unbox(fup_val),
+    template_gfr_l_min      = jsonlite::unbox(gfr_val),
+    top_level_containers    = top_containers,
+    clearance_parameters    = params_out,
+    functional_runs         = runs
+  )
+}
+
+#* Diagnostic — COMPOUND / HIDDEN-PROCESS PROBE (audit of unverified inputs).
+#* Part A (read-only): every parameter (value, unit, formula?) in:
+#*   - the compound container (Compound type, pKa, B/P, fu ...)
+#*   - every top-level process / molecule container (Undefined Liver
+#*     metabolism, CYP3A4, hepatic clearance)
+#*   - the tubular-secretion process
+#*   - the IV application (to see whether dose -> amount uses MW)
+#* Part B (functional, throwaway sims): total CL = Dose/AUCinf for
+#*   baseline, TS = 0, and TS = 0 + GFR fraction = 0. The last run should
+#*   be ~0 L/h if nothing else eliminates the drug; anything left over is a
+#*   hidden pathway that /simulate does not yet control.
+#* Does NOT touch /simulate.
+#* @get /probe-compound
+function() {
+  TS_PATH       <- "Neighborhoods|Kidney_pls_Kidney_ur|Aciclovir|Renal Clearances-TS-Aciclovir|Tubular secretion"
+  GFR_FRAC_PATH <- "Neighborhoods|Kidney_pls_Kidney_ur|Aciclovir|Glomerular Filtration-GFR-Aciclovir|GFR fraction"
+  DOSE_PATH     <- "Events|IV 250mg 10min|Application_1|ProtocolSchemaItem|Dose"
+
+  s1 <- function(x, na = NA) if (is.null(x) || length(x) == 0) na else x[[1]]
+  describe <- function(p) list(
+    path       = jsonlite::unbox(p$path),
+    value      = jsonlite::unbox(s1(tryCatch(p$value, error = function(e) NA))),
+    unit       = jsonlite::unbox(s1(tryCatch(p$unit, error = function(e) NA), NA_character_)),
+    is_formula = jsonlite::unbox(s1(tryCatch(p$isFormula, error = function(e) NA))),
+    formula    = jsonlite::unbox(s1(tryCatch(p$formulaString, error = function(e) NA), NA_character_))
+  )
+  # Direct children AND all descendants of a container, de-duplicated.
+  list_under <- function(sim, prefix) {
+    seen <- character(0); out <- list()
+    for (pat in c(paste0(prefix, "|*"), paste0(prefix, "|**|*"))) {
+      found <- tryCatch(getAllParametersMatching(pat, sim), error = function(e) list())
+      for (p in found) if (!(p$path %in% seen)) {
+        seen <- c(seen, p$path); out[[length(out) + 1]] <- describe(p)
+      }
+    }
+    out
+  }
+
+  sim0 <- loadSimulation(PKML_TEMPLATE, loadFromCache = FALSE)
+  groups <- list(
+    compound               = "Aciclovir",
+    undefined_liver_metab  = "Aciclovir-Undefined Liver Metabolite",
+    undefined_liver_enzyme = "Undefined Liver",
+    cyp3a4                 = "CYP3A4",
+    hepatic_clearance_proc = "Aciclovir-Total Hepatic Clearance-Test",
+    tubular_secretion      = "Neighborhoods|Kidney_pls_Kidney_ur|Aciclovir|Renal Clearances-TS-Aciclovir",
+    iv_application         = "Events|IV 250mg 10min"
+  )
+  structure <- lapply(groups, function(g) list_under(sim0, g))
+
+  run_cl <- function(label, mods) {
+    tryCatch({
+      sim <- loadSimulation(PKML_TEMPLATE, loadFromCache = FALSE)
+      for (path in names(mods)) {
+        setParameterValues(parameters = list(getParameter(path, sim)), values = mods[[path]])
+      }
+      dose_umol <- getParameter(DOSE_PATH, sim)$value /
+                   getParameter(paste0(DRUG_PREFIX, "Molecular weight"), sim)$value
+      clearOutputs(sim)
+      addOutputs(quantitiesOrPaths = PLASMA_PATH, simulation = sim)
+      res <- runSimulations(simulations = sim)[[1]]
+      raw <- getOutputValues(simulationResults = res, quantitiesOrPaths = PLASMA_PATH)
+      t_min <- raw$data$Time; c_um <- raw$data[[PLASMA_PATH]]
+      auc_last <- trap_auc(t_min, c_um)
+      thalf_h  <- terminal_thalf(t_min / 60, c_um)
+      auc_inf  <- if (!is.na(thalf_h)) auc_last + tail(c_um, 1) / (log(2) / (thalf_h * 60)) else NA
+      list(
+        label                = jsonlite::unbox(label),
+        t_half_h             = jsonlite::unbox(thalf_h),
+        pct_auc_extrapolated = jsonlite::unbox(if (!is.na(auc_inf)) 100 * (auc_inf - auc_last) / auc_inf else NA),
+        total_cl_l_h         = jsonlite::unbox(if (!is.na(auc_inf) && auc_inf > 0) dose_umol / auc_inf * 60 else NA),
+        c_end_over_cmax      = jsonlite::unbox(tail(c_um, 1) / max(c_um))
+      )
+    }, error = function(e) list(label = jsonlite::unbox(label), error = jsonlite::unbox(e$message)))
+  }
+
+  runs <- list(
+    run_cl("baseline (template as-is)", list()),
+    run_cl("TS = 0", setNames(list(0), TS_PATH)),
+    run_cl("TS = 0 + GFR fraction = 0 (expect ~0 L/h)", setNames(list(0, 0), c(TS_PATH, GFR_FRAC_PATH)))
+  )
+
+  list(structure = structure, functional_runs = runs)
+}
+
 #* Run a PBPK simulation for a drug described by its physicochemical
-#* parameters.  All parameters come from admet.py output.
-#*
-#* Request body (JSON):
-#*   drug_name   : string   — label for logging/response
-#*   logp        : float    — lipophilicity (log P)
-#*   fup         : float    — fraction unbound in plasma [0-1]
-#*   mw          : float    — molecular weight [g/mol]
-#*   pka_acid    : float    — acid pKa  (0 if not applicable)
-#*   pka_base    : float    — base pKa  (0 if not applicable)
-#*   peff_cms    : float    — intestinal permeability [cm/s]
-#*   rb          : float    — blood:plasma concentration ratio
-#*   dose_mg     : float    — dose [mg]
-#*   t_end_h     : float    — simulation duration [hours]  default 24
-#*
-#* Response body (JSON):
-#*   drug_name, status, nca{cmax_mg_l, tmax_h, auc_mg_l_h, t_half_h},
-#*   time_h[], conc_mg_l[]
+#* parameters. All parameters come from admet.py output.
 #*
 #* @post /simulate
 #* @serializer json
 function(req, res) {
+
+  warnings_list <- c()
 
   # ── Parse body ─────────────────────────────────────────────────────
   body <- tryCatch(
@@ -126,6 +475,15 @@ function(req, res) {
   dose_mg    <- as.numeric(body$dose_mg     %||% 250.0)
   t_end_h    <- as.numeric(body$t_end_h     %||% 24.0)
 
+  # New — passed through by osp_client.py but not yet fully mapped below.
+  # See the /params diagnostic endpoint to find the real paths for these
+  # in THIS template, then hardcode them once confirmed.
+  clint_l_h   <- if (!is.null(body$clint_l_h))   as.numeric(body$clint_l_h)   else NA_real_
+  clrenal_l_h <- if (!is.null(body$clrenal_l_h)) as.numeric(body$clrenal_l_h) else NA_real_
+  cl_hepatic_l_h <- if (!is.null(body$cl_hepatic_l_h)) as.numeric(body$cl_hepatic_l_h) else NA_real_
+  ka_h        <- if (!is.null(body$ka_h))        as.numeric(body$ka_h)        else NA_real_
+  f_oral      <- if (!is.null(body$f_oral))      as.numeric(body$f_oral)      else NA_real_
+
   # ── Load template (fresh copy each call) ──────────────────────────
   sim <- tryCatch(
     loadSimulation(PKML_TEMPLATE, loadFromCache = FALSE),
@@ -136,7 +494,7 @@ function(req, res) {
   )
   if (!is.null(sim$error)) return(sim)
 
-  # ── Build parameter vectors ────────────────────────────────────────
+  # ── Apply physicochemical parameters (logp/fup/mw/peff/rb/pka) ─────
   param_paths <- c(
     paste0(DRUG_PREFIX, "Lipophilicity"),
     paste0(DRUG_PREFIX, "Fraction unbound (plasma, reference value)"),
@@ -146,23 +504,14 @@ function(req, res) {
     paste0(DRUG_PREFIX, "pKa value 0"),
     paste0(DRUG_PREFIX, "pKa value 1")
   )
-
   param_values <- c(
-    logp,
-    fup,
-    mw_to_osp(mw),
-    peff_to_osp(peff_cms),
-    rb,
-    pka_acid,
-    pka_base
+    logp, fup, mw_to_osp(mw), peff_to_osp(peff_cms), rb, pka_acid, pka_base
   )
-
-  # ── Apply parameters ───────────────────────────────────────────────
   tryCatch(
     setParameterValuesByPath(
-      values      = param_values,
-      parameterPaths      = param_paths,
-      simulation      = sim
+      values         = param_values,
+      parameterPaths = param_paths,
+      simulation     = sim
     ),
     error = function(e) {
       res$status <- 500L
@@ -170,14 +519,194 @@ function(req, res) {
     }
   )
 
+  # ── Apply dose (FIX #2: target the ONE exact Dose parameter) ────────
+  # Diagnostics (GET /params?keyword=Dose) showed the wildcard search
+  # was matching THREE parameters on the same event:
+  #   .../ProtocolSchemaItem|Dose
+  #   .../ProtocolSchemaItem|DosePerBodySurfaceArea
+  #   .../ProtocolSchemaItem|DosePerBodyWeight
+  # Setting all three to the same absolute value is what caused the
+  # multi-million-fold blowup — DosePerBodyWeight in particular gets
+  # multiplied internally by the organism's body weight. We now target
+  # ONLY the exact literal path, confirmed via diagnostics. This path is
+  # baked into the Aciclovir.pkml template itself (its only built-in
+  # dosing event is "IV 250mg 10min") and does not change based on the
+  # drug/dose being simulated — only the VALUE at this path changes.
+  #
+  # NOTE: this confirms the template's only application event is IV,
+  # not oral — sending route="oral" currently has no effect on how the
+  # dose is administered. Oral drugs (e.g. Caffeine) compared against
+  # oral clinical references will not be a fair comparison until a real
+  # oral application event is built. Tracked separately from this fix.
+  DOSE_PARAM_PATH <- "Events|IV 250mg 10min|Application_1|ProtocolSchemaItem|Dose"
+
+  dose_param <- tryCatch(getParameter(DOSE_PARAM_PATH, sim), error = function(e) NULL)
+
+  if (!is.null(dose_param)) {
+    unit <- tryCatch(dose_param$unit, error = function(e) NA_character_)
+    # CONFIRMED via [DOSE DEBUG]: this parameter's real unit is "kg".
+    # mg -> kg: divide by 1e6 (1 kg = 1,000,000 mg).
+    dose_value <- if (!is.na(unit) && grepl("^kg$", unit, ignore.case = TRUE)) {
+      dose_mg / 1e6
+    } else if (!is.na(unit) && grepl("mg", unit, ignore.case = TRUE)) {
+      dose_mg
+    } else if (!is.na(unit) && grepl("^g$", unit, ignore.case = TRUE)) {
+      dose_mg / 1000.0
+    } else {
+      # Fallback only if unit is something unexpected — still logged below.
+      mg_to_umol(dose_mg, mw)
+    }
+    warnings_list[[length(warnings_list) + 1]] <- paste0(
+      "[DOSE DEBUG] path='", DOSE_PARAM_PATH, "' reported_unit='",
+      if (is.na(unit)) "UNKNOWN" else unit, "' dose_mg_requested=", dose_mg,
+      " value_actually_set=", dose_value
+    )
+    tryCatch(
+      setParameterValues(parameters = list(dose_param), values = dose_value),
+      error = function(e) {
+        warnings_list[[length(warnings_list) + 1]] <<- paste0(
+          "Could not set dose on '", DOSE_PARAM_PATH, "': ", e$message
+        )
+      }
+    )
+  } else {
+    warnings_list[[length(warnings_list) + 1]] <- paste0(
+      "DOSE NOT APPLIED — exact path '", DOSE_PARAM_PATH, "' not found. ",
+      "Simulation ran with the TEMPLATE'S BUILT-IN DOSE, not dose_mg=", dose_mg, ". ",
+      "Re-run diagnose_bridge.py to check if the path changed."
+    )
+  }
+
+  # ── Apply clearance / absorption overrides (best-effort) ────────────
+  # NOTE: PK-Sim/OSP typically models hepatic clearance as enzyme
+  # reactions (Vmax/Km per CYP) and absorption as permeability-limited
+  # (already handled above via peff), not as flat CLint/ka scalars. A
+  # flat override may not have a direct 1:1 parameter to write to in
+  # this template — hence best-effort search + explicit warning rather
+  # than silent no-op OR a guessed-wrong path.
+  try_map_scalar <- function(value, label, patterns) {
+    if (is.na(value)) return(invisible(NULL))
+    matches <- find_params(sim, patterns)
+    if (length(matches) == 0) {
+      warnings_list[[length(warnings_list) + 1]] <<- paste0(
+        label, "=", value, " NOT APPLIED — no matching parameter found in ",
+        "template for patterns [", paste(patterns, collapse = ", "), "]. ",
+        "Run GET /params?keyword=", strsplit(label, " ")[[1]][1],
+        " to find the real path, then hardcode it in plumber.R."
+      )
+    } else {
+      tryCatch(
+        setParameterValues(parameters = matches, values = rep(value, length(matches))),
+        error = function(e) {
+          warnings_list[[length(warnings_list) + 1]] <<- paste0(
+            label, " found but could not be set: ", e$message
+          )
+        }
+      )
+    }
+  }
+
+  # ── Renal + hepatic clearance (exact paths, from /probe-elimination) ──
+  # Probe findings (Aciclovir template, IV, CL = Dose/AUCinf):
+  #  * Template has a hidden Aciclovir-specific TUBULAR SECRETION process
+  #    (constant 0.412 l/min) = ~13.8 L/h of the template's 16.4 L/h.
+  #    It must be switched off for any other drug or it leaks into every run.
+  #  * "Specific clearance" [1/min] is a PK-Sim FORMULA of "Plasma clearance"
+  #    [l/min/kg] (inverse well-stirred inside PK-Sim). Plasma clearance is
+  #    the real input; setting Specific clearance directly overwrites the
+  #    formula. Plasma clearance 0.001 l/min/kg -> +5.7 L/h measured vs
+  #    4.06 L/h nominal (~1.4x for Aciclovir; drug-dependent) — hence the
+  #    clearance_check below, which reports target vs achieved every run.
+  #  * GFR fraction is linear (0 / 0.5 / 1 -> +0 / +1.32 / +2.54 L/h with
+  #    tubular secretion still on).
+  # Only applied when the caller sends the value, so test_bridge.py
+  # (which sends neither) still runs the untouched template.
+  TS_PATH        <- "Neighborhoods|Kidney_pls_Kidney_ur|Aciclovir|Renal Clearances-TS-Aciclovir|Tubular secretion"
+  GFR_FRAC_PATH  <- "Neighborhoods|Kidney_pls_Kidney_ur|Aciclovir|Glomerular Filtration-GFR-Aciclovir|GFR fraction"
+  GFR_PATH       <- "Organism|Kidney|GFR"
+  HEP_PROC       <- "Aciclovir-Total Hepatic Clearance-Test"
+  PLASMA_CL_PATH <- paste0(HEP_PROC, "|Plasma clearance")
+  SPEC_CL_PATH   <- paste0(HEP_PROC, "|Specific clearance")
+
+  set_and_log <- function(path, value, tag) {
+    p <- tryCatch(getParameter(path, sim), error = function(e) NULL)
+    if (is.null(p)) {
+      warnings_list[[length(warnings_list) + 1]] <<- paste0(
+        "[", tag, "] PATH NOT FOUND '", path, "' — value ", value, " NOT applied")
+      return(FALSE)
+    }
+    before <- p$value
+    ok <- tryCatch({
+      setParameterValues(parameters = list(p), values = value); TRUE
+    }, error = function(e) {
+      warnings_list[[length(warnings_list) + 1]] <<- paste0(
+        "[", tag, "] could not set '", path, "': ", e$message); FALSE
+    })
+    after <- tryCatch(getParameter(path, sim)$value, error = function(e) NA)
+    warnings_list[[length(warnings_list) + 1]] <<- paste0(
+      "[", tag, "] '", path, "' unit='", p$unit, "' before=", signif(before, 6),
+      " requested=", signif(value, 6), " read_back=", signif(after, 6))
+    ok
+  }
+
+  body_weight_kg <- tryCatch(getParameter("Organism|Weight", sim)$value, error = function(e) NA_real_)
+  gfr_l_min      <- tryCatch(getParameter(GFR_PATH, sim)$value,          error = function(e) NA_real_)
+
+  # Renal: CLrenal [L/h] = GFR [l/min] * 60 * fup * GFR_fraction
+  if (!is.na(clrenal_l_h)) {
+    set_and_log(TS_PATH, 0, "RENAL")
+    if (!is.na(gfr_l_min) && gfr_l_min > 0 && fup > 0) {
+      gfr_fraction <- clrenal_l_h / (gfr_l_min * 60 * fup)
+      set_and_log(GFR_FRAC_PATH, gfr_fraction, "RENAL")
+      warnings_list[[length(warnings_list) + 1]] <- paste0(
+        "[RENAL] CLrenal=", clrenal_l_h, " L/h  GFR=", signif(gfr_l_min, 5),
+        " l/min  fup=", fup, "  -> GFR fraction=", signif(gfr_fraction, 5),
+        if (gfr_fraction > 1) "  (>1: net secretion lumped into filtration — check clearance_check)" else "")
+    } else {
+      warnings_list[[length(warnings_list) + 1]] <- "[RENAL] GFR or fup unusable — GFR fraction NOT set"
+    }
+  }
+
+  # Hepatic: Plasma clearance [l/min/kg] = CL_hepatic [L/h] / 60 / BW [kg]
+  if (!is.na(cl_hepatic_l_h)) {
+    if (!is.na(body_weight_kg) && body_weight_kg > 0) {
+      set_and_log(PLASMA_CL_PATH, cl_hepatic_l_h / 60 / body_weight_kg, "HEPATIC")
+      spec_now <- tryCatch(getParameter(SPEC_CL_PATH, sim)$value, error = function(e) NA)
+      warnings_list[[length(warnings_list) + 1]] <- paste0(
+        "[HEPATIC] CL_hepatic=", signif(cl_hepatic_l_h, 5), " L/h  BW=", signif(body_weight_kg, 5),
+        " kg  -> Specific clearance recomputed by PK-Sim formula = ", signif(spec_now, 6), " 1/min")
+    } else {
+      warnings_list[[length(warnings_list) + 1]] <- "[HEPATIC] body weight unusable — Plasma clearance NOT set"
+    }
+    # One-off visibility: every parameter in the hepatic process container,
+    # to see whether the formula's fu / B2P inputs are process-level copies
+    # still holding Aciclovir's values.
+    hep_params <- tryCatch(getAllParametersMatching(paste0(HEP_PROC, "|*"), sim), error = function(e) list())
+    for (hp in hep_params) {
+      warnings_list[[length(warnings_list) + 1]] <- paste0(
+        "[HEPATIC PROC PARAM] ", hp$path, " = ", signif(hp$value, 6), " ", hp$unit)
+    }
+  } else if (!is.na(clint_l_h)) {
+    warnings_list[[length(warnings_list) + 1]] <- paste0(
+      "[HEPATIC] clint_l_h=", clint_l_h, " received but no cl_hepatic_l_h — hepatic clearance NOT applied")
+  }
+  # ka / F are deliberately NOT auto-mapped: admet.py's own reference_pk.py
+  # notes a double-count bug when ka/F and permeability-limited absorption
+  # are both active for this template (see Aciclovir entry history). Until
+  # that's resolved, ka/F are reported in warnings only, not applied.
+  if (!is.na(ka_h) || !is.na(f_oral)) {
+    warnings_list[[length(warnings_list) + 1]] <- paste0(
+      "ka=", ka_h, " F=", f_oral, " NOT APPLIED — this template's absorption ",
+      "is permeability-limited (peff), and admet.py's own reference data notes ",
+      "ka/F conflict with that model. Needs a deliberate decision, not an ",
+      "auto-map. See Step 4 in the validation plan."
+    )
+  }
+
   # ── Configure output ───────────────────────────────────────────────
-  # Keep the existing output intervals from the template but add our path
   tryCatch({
     clearOutputs(sim)
-    addOutputs(
-      quantitiesOrPaths = PLASMA_PATH,
-      simulation        = sim
-    )
+    addOutputs(quantitiesOrPaths = PLASMA_PATH, simulation = sim)
   }, error = function(e) {
     res$status <- 500L
     stop(paste("Output config error:", e$message))
@@ -194,10 +723,7 @@ function(req, res) {
 
   # ── Extract C(t) ───────────────────────────────────────────────────
   raw <- tryCatch(
-    getOutputValues(
-      simulationResults = sim_results,
-      quantitiesOrPaths = PLASMA_PATH
-    ),
+    getOutputValues(simulationResults = sim_results, quantitiesOrPaths = PLASMA_PATH),
     error = function(e) {
       res$status <- 500L
       stop(paste("Result extraction failed:", e$message))
@@ -206,9 +732,8 @@ function(req, res) {
 
   t_min  <- raw$data$Time
   c_umol <- raw$data[[PLASMA_PATH]]
-
-  t_h   <- min_to_h(t_min)
-  c_mgl <- umol_to_mgl(c_umol, mw)
+  t_h    <- min_to_h(t_min)
+  c_mgl  <- umol_to_mgl(c_umol, mw)
 
   # ── NCA ────────────────────────────────────────────────────────────
   cmax   <- max(c_mgl, na.rm = TRUE)
@@ -216,7 +741,19 @@ function(req, res) {
   auc    <- trap_auc(t_h, c_mgl)
   t_half <- terminal_thalf(t_h, c_mgl)
 
-  # ── Response — use unbox() so scalars don't become [value] in JSON ──
+  # ── Clearance check: target vs achieved (valid because the event is IV) ──
+  auc_inf <- if (!is.na(t_half)) auc + tail(c_mgl, 1) / (log(2) / t_half) else NA_real_
+  cl_achieved <- if (!is.na(auc_inf) && auc_inf > 0) dose_mg / auc_inf else NA_real_
+  cl_target <- sum(c(if (!is.na(clrenal_l_h)) clrenal_l_h, if (!is.na(cl_hepatic_l_h)) cl_hepatic_l_h))
+  clearance_check <- list(
+    cl_target_l_h   = jsonlite::unbox(if (!is.na(clrenal_l_h) || !is.na(cl_hepatic_l_h)) cl_target else NA),
+    cl_achieved_l_h = jsonlite::unbox(if (!is.na(cl_achieved)) round(cl_achieved, 4) else NA),
+    auc_inf_mg_l_h  = jsonlite::unbox(if (!is.na(auc_inf)) round(auc_inf, 4) else NA),
+    ratio_achieved_over_target = jsonlite::unbox(
+      if (!is.na(cl_achieved) && cl_target > 0) round(cl_achieved / cl_target, 3) else NA)
+  )
+
+  # ── Response ──────────────────────────────────────────────────────
   list(
     drug_name = jsonlite::unbox(drug_name),
     status    = jsonlite::unbox("success"),
@@ -226,7 +763,9 @@ function(req, res) {
       auc_mg_l_h = jsonlite::unbox(round(auc,    4)),
       t_half_h   = if (!is.na(t_half)) jsonlite::unbox(round(t_half, 3)) else NULL
     ),
+    clearance_check = clearance_check,
     time_h    = round(t_h,   3),
-    conc_mg_l = round(c_mgl, 8)
+    conc_mg_l = round(c_mgl, 8),
+    warnings  = if (length(warnings_list) > 0) as.list(warnings_list) else list()
   )
 }

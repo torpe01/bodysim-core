@@ -165,10 +165,16 @@ class OSPClient:
         elif drug_type == "basic":
             pka_acid, pka_base = 0.0, float(pka)
         elif drug_type == "zwitterion":
-            # admet.py stores pka as tuple/list for zwitterions
-            pkas = pka if isinstance(pka, (list, tuple)) else [pka, 0.0]
-            pka_acid = float(pkas[0]) if len(pkas) > 0 else 0.0
-            pka_base = float(pkas[1]) if len(pkas) > 1 else 0.0
+            # reference_pk.py stores zwitterion pKa as {"acid": x, "base": y}
+            # (Amoxicillin, Ciprofloxacin); older code paths used a list/tuple.
+            # Previously only list/tuple was handled -> float(dict) TypeError.
+            if isinstance(pka, dict):
+                pka_acid = float(pka.get("acid") or 0.0)
+                pka_base = float(pka.get("base") or 0.0)
+            else:
+                pkas = pka if isinstance(pka, (list, tuple)) else [pka, 0.0]
+                pka_acid = float(pkas[0]) if len(pkas) > 0 else 0.0
+                pka_base = float(pkas[1]) if len(pkas) > 1 else 0.0
         else:
             pka_acid, pka_base = 0.0, 0.0
 
@@ -180,8 +186,25 @@ class OSPClient:
         # ── Blood:plasma ratio ────────────────────────────────────────────
         rb = float(drug.get("Rb") or drug.get("rb") or 1.0)
 
-        return {
+        # ── Clearance / absorption ──────────────────────────────────────
+        # FIX: these were computed by admet.py / build_drug_profile() but
+        # previously never left Python — plumber.R had no way to see them.
+        # plumber.R currently maps clint_l_h/clrenal_l_h on a best-effort
+        # basis and reports a warning if no matching template parameter is
+        # found; ka_h/f_oral are sent for visibility but deliberately NOT
+        # auto-applied server-side (see plumber.R comments re: permeability
+        # double-count risk for this template).
+        clint_l_h   = drug.get("CLint")
+        clrenal_l_h = drug.get("CLrenal")
+        ka_h        = drug.get("ka")
+        f_oral      = drug.get("F")
+
+        payload = {
             "drug_name": str(drug.get("name", "Drug")),
+            # Sent so plumber.R can set PK-Sim's "Compound type" for each pKa
+            # slot. Without it the template keeps Aciclovir's compound types
+            # and a pKa can be applied to the wrong ionisation type.
+            "drug_type": str(drug_type),
             "logp":      float(drug.get("logp", 0.0)),
             "fup":       float(drug.get("fup",  0.5)),
             "mw":        float(drug.get("mw",   300.0)),
@@ -192,6 +215,29 @@ class OSPClient:
             "dose_mg":   float(dose_mg),
             "t_end_h":   float(t_end_h),
         }
+        if clint_l_h is not None:
+            payload["clint_l_h"] = float(clint_l_h)
+            # PK-Sim's "Plasma clearance" input is an organ (hepatic plasma)
+            # clearance, NOT an intrinsic clearance — PK-Sim does its own
+            # inverse well-stirred step to get Specific clearance. So convert
+            # admet.py's CLint back to CL_hepatic with the forward
+            # well-stirred model, using the SAME Q_h and fup convention
+            # admet._resolve_clint() used to derive CLint (Q_h = 87 L/h,
+            # fup, no B:P). For TEST A this reproduces cl_systemic exactly
+            # (Caffeine: CLint 8.91 -> 5.35 L/h); for TEST B it converts
+            # admet's predicted CLint the same way.
+            q_h = 87.0
+            fup_ws = float(drug.get("fup", 0.5))
+            fu_cl = fup_ws * float(clint_l_h)
+            payload["cl_hepatic_l_h"] = (q_h * fu_cl / (q_h + fu_cl)) if fu_cl > 0 else 0.0
+        if clrenal_l_h is not None:
+            payload["clrenal_l_h"] = float(clrenal_l_h)
+        if ka_h is not None:
+            payload["ka_h"] = float(ka_h)
+        if f_oral is not None:
+            payload["f_oral"] = float(f_oral)
+
+        return payload
 
     # ── Main entry point ─────────────────────────────────────────────────────
 

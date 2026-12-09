@@ -1,112 +1,130 @@
 """
-test_caffeine_bridge.py — FIRST TASK: connect admet.py to the OSP bridge
-for the first real (non-template) drug.
+test_caffeine_bridge.py — TEST A vs TEST B for the admet.py -> OSP bridge.
 
-Run from the repo root (bodysim_engine/ must be a sibling or on sys.path),
-inside your Codespaces environment where R / .NET / ospsuite are installed:
+TEST A — Calibrated inputs (reference_pk.py overrides)
+  Isolates: is the OSP bridge / PK-Sim physics correct?
+  build_drug_profile() is called with the literature-calibrated
+  cl_systemic / clrenal / ka / F / p_eff values straight out of
+  REFERENCE_PK["Caffeine"]. Run this first.
+
+TEST B — Fully predicted inputs (admet.py alone, no overrides)
+  Isolates: how good is admet.py's own ML/QSPR prediction, end-to-end?
+  Only SMILES + logp + fup + mw + pka + drug_type are passed; CLint,
+  CLrenal, ka, F, and permeability all come from admet.py's own models
+  (or its defaults, in the case of permeability — see limitation note).
+  Only run this once TEST A passes; don't mix the two questions.
+
+Run from the repo root (bodysim_engine/) inside your Codespaces env:
 
     export DOTNET_ROOT=$HOME/.dotnet
     export PATH=$PATH:$HOME/.dotnet
-    python bodysim_engine/test_caffeine_bridge.py
-
-This does NOT run in this chat sandbox — it needs the plumber.R / PK-Sim
-stack from your devcontainer. Written to drop straight into your repo.
+    python test_caffeine_bridge.py
 """
 
 import sys
 import os
 
 # admet.py uses relative imports (e.g. "from .physiology import ...") because
-# it lives inside the engine/ package. It must be imported as engine.admet,
-# NOT loaded standalone from inside engine/ — that's what broke the first run.
+# it lives inside the engine/ package, so it must be imported as engine.admet,
+# not loaded standalone.
 sys.path.insert(0, os.path.dirname(__file__))   # repo root: bodysim_engine/
 
-from engine.admet import build_drug_profile     # noqa: E402  (Layer 1 — core IP)
-from osp_client import OSPClient                # noqa: E402  (Layer 2 — bridge)
+from engine.admet import build_drug_profile                # noqa: E402
+from engine.validation.reference_pk import REFERENCE_PK    # noqa: E402
+from osp_client import OSPClient                            # noqa: E402
 
-# ── Test drug: Caffeine ──────────────────────────────────────────────────
-# KNOWN LIMITATION: build_drug_profile() does not output p_eff / peff_cms
-# (admet.py has no permeability field in its returned profile dict), so
-# osp_client._map_to_osp_params() always falls back to a default 1e-5 cm/s
-# unless the drug dict explicitly carries peff_cms. Until admet.py is
-# refactored to predict this, we hardcode the literature value from
-# reference_pk.py per drug. Do NOT treat this as admet.py output — it is a
-# manual override for this test only.
-CAFFEINE = dict(
-    name="Caffeine",
-    logp=-0.07,
-    fup=0.64,
-    mw=194.2,
-    pka=0.52,            # matches reference_pk.py fixture (no effect on
-                          # OSP result for a neutral drug, kept for consistency)
-    drug_type="neutral",
-)
-PEFF_CMS_OVERRIDE = 1.7e-5   # hardcoded from reference_pk.py — see limitation above
-DOSE_MG = 200
+DRUG_NAME = "Caffeine"
+REF = REFERENCE_PK[DRUG_NAME]
+
+# Ground truth pulled straight from reference_pk.py — no hand-typed numbers.
+DOSE_MG = REF["dose"]      # 100 mg (NOT 200 — earlier runs used the wrong dose)
+ROUTE = REF["route"]       # "oral"
 T_END_H = 24.0
-
-# Clinical reference values (from literature, per session prompt)
-REF_CMAX = 1.94   # mg/L
-REF_AUC  = 15.5   # mg/L·h
-REF_THALF = 5.0   # h
+REF_CMAX = REF["cmax"]     # 1.94 mg/L
+REF_AUC = REF["auc"]       # 15.5 mg/L*h
 
 FOLD_LO, FOLD_HI = 0.5, 2.0   # industry-standard 2-fold acceptance window
 
+# KNOWN LIMITATION: build_drug_profile() does not output p_eff / peff_cms
+# on its own — admet.py has no permeability prediction in its returned
+# profile dict, so osp_client._map_to_osp_params() silently falls back to
+# a generic 1e-5 cm/s unless a p_eff/peff_cms key is explicitly present.
+# TEST A supplies the literature p_eff via REFERENCE_PK (passed straight
+# through build_drug_profile's **kwargs, picked up automatically). TEST B
+# deliberately does NOT override it, so it honestly reflects what admet.py
+# alone currently produces (i.e. the generic default, gap included).
+
+
+def run_simulation(client, profile, label):
+    print(f"\n--- {label}: {DRUG_NAME} ---")
+    print(f"   CLint={profile.get('CLint', float('nan')):.3f} L/h  "
+          f"CLrenal={profile.get('CLrenal', float('nan')):.3f} L/h  "
+          f"ka={profile.get('ka', float('nan')):.3f} h^-1  "
+          f"F={profile.get('F', float('nan')):.3f}  "
+          f"Rb={profile.get('Rb', float('nan')):.3f}  "
+          f"p_eff/peff_cms={profile.get('p_eff', profile.get('peff_cms', 'DEFAULT (1e-5, no override)'))}")
+
+    result = client.simulate(drug=profile, dose_mg=DOSE_MG, route=ROUTE, t_end_h=T_END_H)
+
+    if result.get("status") != "success":
+        print(f"   [FAIL] Simulation error: {result.get('error')}")
+        return False
+
+    nca = result.get("nca", {})
+    pred_cmax = nca.get("cmax_mg_l")
+    pred_auc = nca.get("auc_mg_l_h")
+    pred_thalf = nca.get("t_half_h")
+    pred_cmax = pred_cmax[0] if isinstance(pred_cmax, list) else pred_cmax
+    pred_auc = pred_auc[0] if isinstance(pred_auc, list) else pred_auc
+
+    print(f"   Predicted: Cmax={pred_cmax:.3f} mg/L  AUC={pred_auc:.3f} mg/L*h"
+          + (f"  t1/2={pred_thalf:.2f} h" if pred_thalf else ""))
+
+    cmax_fold = pred_cmax / REF_CMAX
+    auc_fold = pred_auc / REF_AUC
+    cmax_pass = FOLD_LO <= cmax_fold <= FOLD_HI
+    auc_pass = FOLD_LO <= auc_fold <= FOLD_HI
+    overall = cmax_pass and auc_pass
+
+    print(f"   Fold vs obs (Cmax={REF_CMAX}, AUC={REF_AUC} @ {DOSE_MG}mg {ROUTE}):")
+    print(f"     Cmax fold={cmax_fold:.2f}  [{'PASS' if cmax_pass else 'FAIL'}]")
+    print(f"     AUC  fold={auc_fold:.2f}  [{'PASS' if auc_pass else 'FAIL'}]")
+    print(f"   OVERALL: {'PASS' if overall else 'FAIL'}")
+
+    cc = result.get("clearance_check", {})
+    print(f"   Clearance check: target={cc.get('cl_target_l_h')} L/h  "
+          f"achieved={cc.get('cl_achieved_l_h')} L/h  "
+          f"ratio={cc.get('ratio_achieved_over_target')}")
+    for w in result.get("warnings", []):
+        print(f"   [BRIDGE] {w}")
+    return overall
+
 
 def main():
-    # Step 1 & 2 — profile the drug via admet.py
-    print("1. Building drug profile via admet.py ...")
-    profile = build_drug_profile(**CAFFEINE)
-    # Fix 1: admet.py has no p_eff/peff_cms output — override explicitly so
-    # osp_client doesn't silently fall back to its generic 1e-5 default.
-    profile["peff_cms"] = PEFF_CMS_OVERRIDE
-    print(f"   CLint={profile['CLint']:.3f} L/h  CLrenal={profile['CLrenal']:.3f} L/h  "
-          f"ka={profile['ka']:.3f} h^-1  F={profile['F']:.3f}  Rb={profile['Rb']:.3f}  "
-          f"peff_cms={profile['peff_cms']:.2e} (hardcoded override)")
-
-    # Step 3 — pass to osp_client.simulate()
-    print("\n2. Starting OSP bridge (plumber.R + PK-Sim) ...")
     client = OSPClient()
     try:
-        print("\n3. Running simulation ...")
-        result = client.simulate(
-            drug=profile,
-            dose_mg=DOSE_MG,
-            route="oral",
-            t_end_h=T_END_H,
+        # ── TEST A — calibrated inputs (bridge/physics validation) ──────
+        profile_a = build_drug_profile(
+            name=DRUG_NAME,
+            **{k: v for k, v in REF.items() if k not in ("dose", "route", "cmax", "auc")},
         )
+        pass_a = run_simulation(client, profile_a, "TEST A (calibrated)")
 
-        if result.get("status") != "success":
-            print(f"   [FAIL] Simulation error: {result.get('error')}")
-            sys.exit(1)
+        # ── TEST B — admet.py alone, no overrides ────────────────────────
+        if not pass_a:
+            print("\nTEST A did not pass — running TEST B anyway for visibility, "
+                  "but per the validation plan, treat TEST A as the priority fix.")
 
-        nca = result.get("nca", {})
-        pred_cmax = nca.get("cmax_mg_l")
-        pred_auc = nca.get("auc_mg_l_h")
-        pred_thalf = nca.get("t_half_h")
-        pred_cmax = pred_cmax[0] if isinstance(pred_cmax, list) else pred_cmax
-        pred_auc = pred_auc[0] if isinstance(pred_auc, list) else pred_auc
-
-        # Step 4 — print predicted values
-        print(f"\n4. Predicted:  Cmax={pred_cmax:.3f} mg/L   AUC={pred_auc:.3f} mg/L*h"
-              + (f"   t1/2={pred_thalf:.2f} h" if pred_thalf else ""))
-
-        # Step 5 — fold error vs reference
-        cmax_fold = pred_cmax / REF_CMAX
-        auc_fold = pred_auc / REF_AUC
-        print(f"\n5. Fold error vs clinical reference:")
-        print(f"   Cmax: pred={pred_cmax:.3f}  obs={REF_CMAX}  fold={cmax_fold:.2f}")
-        print(f"   AUC : pred={pred_auc:.3f}  obs={REF_AUC}  fold={auc_fold:.2f}")
-
-        # Step 6 — pass/fail vs 2-fold criterion
-        cmax_pass = FOLD_LO <= cmax_fold <= FOLD_HI
-        auc_pass = FOLD_LO <= auc_fold <= FOLD_HI
-        overall_pass = cmax_pass and auc_pass
-
-        print(f"\n6. 2-fold criterion (0.5x - 2.0x):")
-        print(f"   Cmax: {'PASS' if cmax_pass else 'FAIL'}")
-        print(f"   AUC : {'PASS' if auc_pass else 'FAIL'}")
-        print(f"   OVERALL: {'PASS' if overall_pass else 'FAIL'}")
+        profile_b = build_drug_profile(
+            name=DRUG_NAME,
+            logp=REF["logp"],
+            fup=REF["fup"],
+            mw=REF["mw"],
+            pka=REF["pka"],
+            drug_type=REF["drug_type"],
+            smiles=REF["smiles"],
+        )
+        run_simulation(client, profile_b, "TEST B (admet.py predicted, no overrides)")
 
     finally:
         client.stop()
