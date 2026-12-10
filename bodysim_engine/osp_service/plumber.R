@@ -474,6 +474,9 @@ function(req, res) {
   rb         <- as.numeric(body$rb          %||% 1.0)
   dose_mg    <- as.numeric(body$dose_mg     %||% 250.0)
   t_end_h    <- as.numeric(body$t_end_h     %||% 24.0)
+  # "neutral" | "acidic" | "basic" | "zwitterion" (sent by osp_client.py).
+  # NA = old client that does not send it -> legacy pKa behaviour + warning.
+  drug_type  <- if (!is.null(body$drug_type)) tolower(as.character(body$drug_type)) else NA_character_
 
   # New — passed through by osp_client.py but not yet fully mapped below.
   # See the /params diagnostic endpoint to find the real paths for these
@@ -500,13 +503,13 @@ function(req, res) {
     paste0(DRUG_PREFIX, "Fraction unbound (plasma, reference value)"),
     paste0(DRUG_PREFIX, "Molecular weight"),
     paste0(DRUG_PREFIX, "Specific intestinal permeability (transcellular)"),
-    paste0(DRUG_PREFIX, "Blood/Plasma concentration ratio"),
-    paste0(DRUG_PREFIX, "pKa value 0"),
-    paste0(DRUG_PREFIX, "pKa value 1")
+    paste0(DRUG_PREFIX, "Blood/Plasma concentration ratio")
   )
   param_values <- c(
-    logp, fup, mw_to_osp(mw), peff_to_osp(peff_cms), rb, pka_acid, pka_base
+    logp, fup, mw_to_osp(mw), peff_to_osp(peff_cms), rb
   )
+  # pKa values are NOT set here any more — see the IONISATION block below,
+  # which sets each pKa together with its Compound type.
   tryCatch(
     setParameterValuesByPath(
       values         = param_values,
@@ -518,6 +521,70 @@ function(req, res) {
       stop(paste("Parameter error:", e$message))
     }
   )
+
+  # ── Set-and-verify helper (used by every block below) ───────────────
+  set_and_log <- function(path, value, tag) {
+    p <- tryCatch(getParameter(path, sim), error = function(e) NULL)
+    if (is.null(p)) {
+      warnings_list[[length(warnings_list) + 1]] <<- paste0(
+        "[", tag, "] PATH NOT FOUND '", path, "' — value ", value, " NOT applied")
+      return(FALSE)
+    }
+    before <- p$value
+    ok <- tryCatch({
+      setParameterValues(parameters = list(p), values = value); TRUE
+    }, error = function(e) {
+      warnings_list[[length(warnings_list) + 1]] <<- paste0(
+        "[", tag, "] could not set '", path, "': ", e$message); FALSE
+    })
+    after <- tryCatch(getParameter(path, sim)$value, error = function(e) NA)
+    warnings_list[[length(warnings_list) + 1]] <<- paste0(
+      "[", tag, "] '", path, "' unit='", p$unit, "' before=", signif(before, 6),
+      " requested=", signif(value, 6), " read_back=", signif(after, 6))
+    ok
+  }
+  read_val <- function(path) tryCatch(getParameter(path, sim)$value, error = function(e) NA_real_)
+
+  # ── Ionisation: Compound type + pKa, set together per slot ──────────
+  # /probe-compound showed the template compound has ONE acid slot (pKa 9.2)
+  # and ONE base slot (pKa 2.2), encoded CT_ACID=-1, CT_NEUTRAL=0, CT_BASE=1.
+  # The old code wrote pka_acid / pka_base into "pKa value 0/1" without
+  # touching Compound type, so a neutral drug (pka_acid=0, pka_base=0) left
+  # the template's ACID slot active with pKa 0, i.e. a fully ionised acid at
+  # pH 7.4, and basic drugs got their pKa in whichever slot happened to be
+  # typed. Now every slot's type and pKa are set explicitly.
+  if (!is.na(drug_type)) {
+    ion <- switch(drug_type,
+      acidic     = list(ct = c(-1, 0, 0), pka = c(pka_acid, 0, 0)),
+      basic      = list(ct = c( 1, 0, 0), pka = c(pka_base, 0, 0)),
+      zwitterion = list(ct = c(-1, 1, 0), pka = c(pka_acid, pka_base, 0)),
+      neutral    = list(ct = c( 0, 0, 0), pka = c(0, 0, 0)),
+      NULL)
+    if (is.null(ion)) {
+      warnings_list[[length(warnings_list) + 1]] <- paste0(
+        "[IONISATION] unknown drug_type '", drug_type, "' — treated as neutral")
+      ion <- list(ct = c(0, 0, 0), pka = c(0, 0, 0))
+    }
+    for (i in 0:2) {
+      set_and_log(paste0(DRUG_PREFIX, "Compound type ", i), ion$ct[i + 1],  "IONISATION")
+      set_and_log(paste0(DRUG_PREFIX, "pKa value ", i),     ion$pka[i + 1], "IONISATION")
+    }
+    warnings_list[[length(warnings_list) + 1]] <- paste0(
+      "[IONISATION] drug_type=", drug_type,
+      " -> PK-Sim sees acids=", read_val(paste0(DRUG_PREFIX, "pKa_Acids_Count")),
+      " (pKa ", read_val(paste0(DRUG_PREFIX, "pKa_Acid_0")), ")",
+      " bases=", read_val(paste0(DRUG_PREFIX, "pKa_Bases_Count")),
+      " (pKa ", read_val(paste0(DRUG_PREFIX, "pKa_Base_0")), ")")
+  } else {
+    # Legacy path for callers that don't send drug_type (unchanged behaviour).
+    setParameterValuesByPath(
+      values = c(pka_acid, pka_base),
+      parameterPaths = paste0(DRUG_PREFIX, c("pKa value 0", "pKa value 1")),
+      simulation = sim)
+    warnings_list[[length(warnings_list) + 1]] <- paste0(
+      "[IONISATION] no drug_type in request — legacy pKa mapping used; ",
+      "compound types left at Aciclovir template values")
+  }
 
   # ── Apply dose (FIX #2: target the ONE exact Dose parameter) ────────
   # Diagnostics (GET /params?keyword=Dose) showed the wildcard search
@@ -619,6 +686,10 @@ function(req, res) {
   #    clearance_check below, which reports target vs achieved every run.
   #  * GFR fraction is linear (0 / 0.5 / 1 -> +0 / +1.32 / +2.54 L/h with
   #    tubular secretion still on).
+  #  * /probe-compound (TS and GFR both off -> 0.009 L/h) confirmed there is
+  #    NO other elimination pathway: the "Undefined Liver" metabolite and
+  #    CYP3A4 containers are inert (NaN compound properties). With TS off,
+  #    GFR fraction 1 gives 4.97 L/h vs GFR*fup*60 = 5.54 L/h (0.90x).
   # Only applied when the caller sends the value, so test_bridge.py
   # (which sends neither) still runs the untouched template.
   TS_PATH        <- "Neighborhoods|Kidney_pls_Kidney_ur|Aciclovir|Renal Clearances-TS-Aciclovir|Tubular secretion"
@@ -627,27 +698,6 @@ function(req, res) {
   HEP_PROC       <- "Aciclovir-Total Hepatic Clearance-Test"
   PLASMA_CL_PATH <- paste0(HEP_PROC, "|Plasma clearance")
   SPEC_CL_PATH   <- paste0(HEP_PROC, "|Specific clearance")
-
-  set_and_log <- function(path, value, tag) {
-    p <- tryCatch(getParameter(path, sim), error = function(e) NULL)
-    if (is.null(p)) {
-      warnings_list[[length(warnings_list) + 1]] <<- paste0(
-        "[", tag, "] PATH NOT FOUND '", path, "' — value ", value, " NOT applied")
-      return(FALSE)
-    }
-    before <- p$value
-    ok <- tryCatch({
-      setParameterValues(parameters = list(p), values = value); TRUE
-    }, error = function(e) {
-      warnings_list[[length(warnings_list) + 1]] <<- paste0(
-        "[", tag, "] could not set '", path, "': ", e$message); FALSE
-    })
-    after <- tryCatch(getParameter(path, sim)$value, error = function(e) NA)
-    warnings_list[[length(warnings_list) + 1]] <<- paste0(
-      "[", tag, "] '", path, "' unit='", p$unit, "' before=", signif(before, 6),
-      " requested=", signif(value, 6), " read_back=", signif(after, 6))
-    ok
-  }
 
   body_weight_kg <- tryCatch(getParameter("Organism|Weight", sim)$value, error = function(e) NA_real_)
   gfr_l_min      <- tryCatch(getParameter(GFR_PATH, sim)$value,          error = function(e) NA_real_)
@@ -667,24 +717,28 @@ function(req, res) {
     }
   }
 
-  # Hepatic: Plasma clearance [l/min/kg] = CL_hepatic [L/h] / 60 / BW [kg]
+  # Hepatic: Plasma clearance [l/min/kg] = CL_hepatic [L/h] / 60 / BW_process [kg]
+  # /probe-compound showed the hepatic process keeps its OWN copies of the
+  # inputs to the Specific-clearance formula, frozen at Aciclovir's values:
+  #   Fraction unbound (experiment) = 0.85, Lipophilicity (experiment) = -0.097
+  #   (which drives its Blood/Plasma ratio formula), Body weight = 73 kg
+  #   (the organism is 67.73 kg). So they are set to THIS drug's fu / logP,
+  #   and Plasma clearance is converted with the process's own body weight,
+  #   because that is the BW the formula multiplies back by.
   if (!is.na(cl_hepatic_l_h)) {
-    if (!is.na(body_weight_kg) && body_weight_kg > 0) {
-      set_and_log(PLASMA_CL_PATH, cl_hepatic_l_h / 60 / body_weight_kg, "HEPATIC")
-      spec_now <- tryCatch(getParameter(SPEC_CL_PATH, sim)$value, error = function(e) NA)
+    set_and_log(paste0(HEP_PROC, "|Fraction unbound (experiment)"), fup,  "HEPATIC")
+    set_and_log(paste0(HEP_PROC, "|Lipophilicity (experiment)"),    logp, "HEPATIC")
+    hep_bw_kg <- read_val(paste0(HEP_PROC, "|Body weight"))
+    if (is.na(hep_bw_kg) || hep_bw_kg <= 0) hep_bw_kg <- body_weight_kg
+    if (!is.na(hep_bw_kg) && hep_bw_kg > 0) {
+      set_and_log(PLASMA_CL_PATH, cl_hepatic_l_h / 60 / hep_bw_kg, "HEPATIC")
       warnings_list[[length(warnings_list) + 1]] <- paste0(
-        "[HEPATIC] CL_hepatic=", signif(cl_hepatic_l_h, 5), " L/h  BW=", signif(body_weight_kg, 5),
-        " kg  -> Specific clearance recomputed by PK-Sim formula = ", signif(spec_now, 6), " 1/min")
+        "[HEPATIC] CL_hepatic=", signif(cl_hepatic_l_h, 5), " L/h  BW(process)=", signif(hep_bw_kg, 5),
+        " kg  BW(organism)=", signif(body_weight_kg, 5),
+        " kg  -> process B/P=", signif(read_val(paste0(HEP_PROC, "|Blood/Plasma concentration ratio")), 5),
+        "  Specific clearance=", signif(read_val(SPEC_CL_PATH), 6), " 1/min")
     } else {
       warnings_list[[length(warnings_list) + 1]] <- "[HEPATIC] body weight unusable — Plasma clearance NOT set"
-    }
-    # One-off visibility: every parameter in the hepatic process container,
-    # to see whether the formula's fu / B2P inputs are process-level copies
-    # still holding Aciclovir's values.
-    hep_params <- tryCatch(getAllParametersMatching(paste0(HEP_PROC, "|*"), sim), error = function(e) list())
-    for (hp in hep_params) {
-      warnings_list[[length(warnings_list) + 1]] <- paste0(
-        "[HEPATIC PROC PARAM] ", hp$path, " = ", signif(hp$value, 6), " ", hp$unit)
     }
   } else if (!is.na(clint_l_h)) {
     warnings_list[[length(warnings_list) + 1]] <- paste0(
