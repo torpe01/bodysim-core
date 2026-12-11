@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# R
+.Rhistory
+.RData
+.Rproj.user/
+
+# Local logs / scratch
+setup.log
+*.zip
+
+# Editors / OS
+.vscode/
+.DS_Store
+Thumbs.db
+
+# PK-Sim template build scratch (the final .pkml templates ARE committed)
+bodysim_engine/osp_service/templates/build/
+*.log

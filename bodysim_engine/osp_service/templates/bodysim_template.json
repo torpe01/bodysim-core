@@ -1,0 +1,384 @@
+{
+  "Name": "BodySim templates",
+  "Version": 81,
+  "ApplicationName": "PK-Sim",
+  "ExpressionProfiles": [],
+  "Individuals": [
+    {
+      "Name": "BodySim Adult",
+      "Seed": 20261211,
+      "OriginData": {
+        "CalculationMethods": [
+          "SurfaceAreaPlsInt_VAR1",
+          "Body surface area - Mosteller"
+        ],
+        "Species": "Human",
+        "Population": "European_ICRP_2002",
+        "Gender": "MALE",
+        "Age": {
+          "Value": 30.0,
+          "Unit": "year(s)"
+        }
+      },
+      "ExpressionProfiles": [],
+      "Parameters": []
+    }
+  ],
+  "Compounds": [
+    {
+      "Name": "BodySimDrug",
+      "IsSmallMolecule": true,
+      "PlasmaProteinBindingPartner": "Albumin",
+      "Lipophilicity": [
+        {
+          "Name": "Default",
+          "Parameters": [
+            {
+              "Name": "Lipophilicity",
+              "Value": 1.0,
+              "ValueOrigin": {},
+              "Unit": "Log Units"
+            }
+          ]
+        }
+      ],
+      "FractionUnbound": [
+        {
+          "Name": "Default",
+          "Parameters": [
+            {
+              "Name": "Fraction unbound (plasma, reference value)",
+              "Value": 0.5,
+              "ValueOrigin": {}
+            }
+          ],
+          "Species": "Human"
+        }
+      ],
+      "Solubility": [
+        {
+          "Name": "Default",
+          "Parameters": [
+            {
+              "Name": "Solubility at reference pH",
+              "Value": 10.0,
+              "ValueOrigin": {},
+              "Unit": "mg/ml"
+            },
+            {
+              "Name": "Reference pH",
+              "Value": 7.0,
+              "ValueOrigin": {}
+            }
+          ]
+        }
+      ],
+      "IntestinalPermeability": [
+        {
+          "Name": "Default",
+          "Parameters": [
+            {
+              "Name": "Specific intestinal permeability (transcellular)",
+              "Value": 0.0006,
+              "ValueOrigin": {},
+              "Unit": "cm/min"
+            }
+          ]
+        }
+      ],
+      "PkaTypes": [],
+      "Processes": [
+        {
+          "InternalName": "LiverClearance",
+          "DataSource": "BodySim",
+          "Species": "Human",
+          "Parameters": [
+            {
+              "Name": "Plasma clearance",
+              "Value": 0.0,
+              "ValueOrigin": {},
+              "Unit": "l/min/kg"
+            }
+          ]
+        },
+        {
+          "InternalName": "GlomerularFiltration",
+          "DataSource": "BodySim",
+          "Species": "Human",
+          "Parameters": [
+            {
+              "Name": "GFR fraction",
+              "Value": 1.0,
+              "ValueOrigin": {}
+            }
+          ]
+        }
+      ],
+      "CalculationMethods": [
+        "Cellular partition coefficient method - PK-Sim Standard",
+        "Cellular permeability - PK-Sim Standard"
+      ],
+      "Parameters": [
+        {
+          "Name": "Molecular weight",
+          "Value": 200.0,
+          "ValueOrigin": {},
+          "Unit": "g/mol"
+        }
+      ]
+    }
+  ],
+  "Formulations": [
+    {
+      "Name": "Oral solution",
+      "FormulationType": "Formulation_Dissolved"
+    }
+  ],
+  "Protocols": [
+    {
+      "Name": "IV 100 mg 10 min",
+      "ApplicationType": "Intravenous",
+      "DosingInterval": "Single",
+      "Parameters": [
+        {
+          "Name": "Start time",
+          "Value": 0.0,
+          "ValueOrigin": {},
+          "Unit": "h"
+        },
+        {
+          "Name": "InputDose",
+          "Value": 100.0,
+          "ValueOrigin": {},
+          "Unit": "mg"
+        },
+        {
+          "Name": "Infusion time",
+          "Value": 10.0,
+          "ValueOrigin": {},
+          "Unit": "min"
+        }
+      ]
+    },
+    {
+      "Name": "PO 100 mg",
+      "ApplicationType": "Oral",
+      "DosingInterval": "Single",
+      "Parameters": [
+        {
+          "Name": "Start time",
+          "Value": 0.0,
+          "ValueOrigin": {},
+          "Unit": "h"
+        },
+        {
+          "Name": "InputDose",
+          "Value": 100.0,
+          "ValueOrigin": {},
+          "Unit": "mg"
+        },
+        {
+          "Name": "Volume of water/body weight",
+          "Value": 3.5,
+          "ValueOrigin": {},
+          "Unit": "ml/kg"
+        }
+      ]
+    }
+  ],
+  "Events": [],
+  "Simulations": [
+    {
+      "Name": "bodysim_iv",
+      "Model": "4Comp",
+      "ObservedData": [],
+      "Solver": {},
+      "OutputSchema": [
+        {
+          "Parameters": [
+            {
+              "Name": "Start time",
+              "Value": 0.0,
+              "ValueOrigin": {},
+              "Unit": "h"
+            },
+            {
+              "Name": "End time",
+              "Value": 2.0,
+              "ValueOrigin": {},
+              "Unit": "h"
+            },
+            {
+              "Name": "Resolution",
+              "Value": 20.0,
+              "ValueOrigin": {},
+              "Unit": "pts/h"
+            }
+          ]
+        },
+        {
+          "Parameters": [
+            {
+              "Name": "Start time",
+              "Value": 2.0,
+              "ValueOrigin": {},
+              "Unit": "h"
+            },
+            {
+              "Name": "End time",
+              "Value": 24.0,
+              "ValueOrigin": {},
+              "Unit": "h"
+            },
+            {
+              "Name": "Resolution",
+              "Value": 4.0,
+              "ValueOrigin": {},
+              "Unit": "pts/h"
+            }
+          ]
+        }
+      ],
+      "Parameters": [],
+      "OutputSelections": [
+        "Organism|PeripheralVenousBlood|BodySimDrug|Plasma (Peripheral Venous Blood)"
+      ],
+      "OutputMappings": [],
+      "Individual": "BodySim Adult",
+      "Compounds": [
+        {
+          "Name": "BodySimDrug",
+          "CalculationMethods": [
+            "Cellular partition coefficient method - PK-Sim Standard",
+            "Cellular permeability - PK-Sim Standard"
+          ],
+          "Alternatives": [
+            {
+              "AlternativeName": "Default",
+              "GroupName": "COMPOUND_SOLUBILITY"
+            },
+            {
+              "AlternativeName": "Default",
+              "GroupName": "COMPOUND_INTESTINAL_PERMEABILITY"
+            }
+          ],
+          "Processes": [
+            {
+              "Name": "Total Hepatic Clearance-BodySim",
+              "SystemicProcessType": "Hepatic"
+            },
+            {
+              "Name": "Glomerular Filtration-BodySim",
+              "SystemicProcessType": "GFR"
+            }
+          ],
+          "Protocol": {
+            "Name": "IV 100 mg 10 min"
+          }
+        }
+      ],
+      "HasResults": false
+    },
+    {
+      "Name": "bodysim_oral",
+      "Model": "4Comp",
+      "ObservedData": [],
+      "Solver": {},
+      "OutputSchema": [
+        {
+          "Parameters": [
+            {
+              "Name": "Start time",
+              "Value": 0.0,
+              "ValueOrigin": {},
+              "Unit": "h"
+            },
+            {
+              "Name": "End time",
+              "Value": 2.0,
+              "ValueOrigin": {},
+              "Unit": "h"
+            },
+            {
+              "Name": "Resolution",
+              "Value": 20.0,
+              "ValueOrigin": {},
+              "Unit": "pts/h"
+            }
+          ]
+        },
+        {
+          "Parameters": [
+            {
+              "Name": "Start time",
+              "Value": 2.0,
+              "ValueOrigin": {},
+              "Unit": "h"
+            },
+            {
+              "Name": "End time",
+              "Value": 24.0,
+              "ValueOrigin": {},
+              "Unit": "h"
+            },
+            {
+              "Name": "Resolution",
+              "Value": 4.0,
+              "ValueOrigin": {},
+              "Unit": "pts/h"
+            }
+          ]
+        }
+      ],
+      "Parameters": [],
+      "OutputSelections": [
+        "Organism|PeripheralVenousBlood|BodySimDrug|Plasma (Peripheral Venous Blood)"
+      ],
+      "OutputMappings": [],
+      "Individual": "BodySim Adult",
+      "Compounds": [
+        {
+          "Name": "BodySimDrug",
+          "CalculationMethods": [
+            "Cellular partition coefficient method - PK-Sim Standard",
+            "Cellular permeability - PK-Sim Standard"
+          ],
+          "Alternatives": [
+            {
+              "AlternativeName": "Default",
+              "GroupName": "COMPOUND_SOLUBILITY"
+            },
+            {
+              "AlternativeName": "Default",
+              "GroupName": "COMPOUND_INTESTINAL_PERMEABILITY"
+            }
+          ],
+          "Processes": [
+            {
+              "Name": "Total Hepatic Clearance-BodySim",
+              "SystemicProcessType": "Hepatic"
+            },
+            {
+              "Name": "Glomerular Filtration-BodySim",
+              "SystemicProcessType": "GFR"
+            }
+          ],
+          "Protocol": {
+            "Name": "PO 100 mg",
+            "Formulations": [
+              {
+                "Name": "Oral solution",
+                "Key": "Formulation"
+              }
+            ]
+          }
+        }
+      ],
+      "HasResults": false
+    }
+  ],
+  "ParameterIdentifications": [],
+  "ObservedData": [],
+  "ObservedDataClassifications": [],
+  "SimulationClassifications": []
+}
