@@ -16,3 +16,7 @@ setup.log
 .vscode/
 .DS_Store
 Thumbs.db
+
+# PK-Sim template build scratch (the final .pkml templates ARE committed)
+bodysim_engine/osp_service/templates/build/
+*.log
