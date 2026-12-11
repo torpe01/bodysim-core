@@ -1,5 +1,9 @@
-# Quick checks — runs on every push and on every pull request into main.
-# About 2 minutes. Does NOT need PK-Sim / ospsuite (simulator tests come later).
+# Quick checks — run ONLY for pull requests into main (the gate before a merge).
+# Plain pushes to a work branch do not trigger it. A run happens when a PR into
+# main is opened, and again if new commits are pushed to that PR's branch
+# (the code being merged changed). Can also be started by hand from the
+# Actions tab ("Run workflow").
+# About 1 minute. Does NOT need PK-Sim / ospsuite (simulator tests come later).
 #
 #   A. Code health:  every Python file compiles, plumber.R parses
 #   B. Translator:   all 23 reference drugs -> valid simulator request
@@ -11,8 +15,6 @@
 name: Quick checks
 
 on:
-  push:
-    branches: ["**"]
   pull_request:
     branches: [main]
   workflow_dispatch:
