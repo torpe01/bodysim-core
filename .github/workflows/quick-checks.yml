@@ -1,0 +1,62 @@
+# Quick checks — run ONLY for pull requests into main (the gate before a merge).
+# Plain pushes to a work branch do not trigger it. A run happens when a PR into
+# main is opened, and again if new commits are pushed to that PR's branch
+# (the code being merged changed). Can also be started by hand from the
+# Actions tab ("Run workflow").
+# About 1 minute. Does NOT need PK-Sim / ospsuite (simulator tests come later).
+#
+#   A. Code health:  every Python file compiles, plumber.R parses
+#   B. Translator:   all 23 reference drugs -> valid simulator request
+#   C. Fixed answers: unit conversions + clearance round-trip
+#   G. Revert guard: plumber.R still contains every verified fix
+#
+# The job name "quick-checks" is what branch protection should require.
+
+name: Quick checks
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: quick-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quick-checks:
+    name: quick-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 (same as Codespaces)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      # Same core list as .devcontainer/setup.sh (minus rpy2, not needed here).
+      # scipy is required: engine/__init__.py imports the simulator, which
+      # imports scipy.integrate. Checked in a clean venv: these are sufficient.
+      - name: Install Python packages needed by the tests
+        run: pip install numpy scipy pandas rdkit requests pytest
+
+      - name: Set up R (base R only, no ospsuite)
+        uses: r-lib/actions/setup-r@v2
+
+      - name: "A. Every Python file compiles"
+        run: python -m compileall -q -x '(^|/)\.git/' .
+
+      - name: "A. plumber.R has no syntax errors"
+        run: Rscript -e 'invisible(parse("bodysim_engine/osp_service/plumber.R")); cat("plumber.R parses OK\n")'
+
+      - name: "C. R unit conversions"
+        run: Rscript bodysim_engine/tests/test_r_conversions.R
+
+      - name: "B + C + G. Translator, fixed answers, revert guard"
+        working-directory: bodysim_engine
+        run: pytest -v tests/test_quick.py
