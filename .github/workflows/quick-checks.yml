@@ -37,8 +37,11 @@ jobs:
           python-version: "3.11"
           cache: pip
 
+      # Same core list as .devcontainer/setup.sh (minus rpy2, not needed here).
+      # scipy is required: engine/__init__.py imports the simulator, which
+      # imports scipy.integrate. Checked in a clean venv: these are sufficient.
       - name: Install Python packages needed by the tests
-        run: pip install numpy pytest requests rdkit
+        run: pip install numpy scipy pandas rdkit requests pytest
 
       - name: Set up R (base R only, no ospsuite)
         uses: r-lib/actions/setup-r@v2
