@@ -116,6 +116,36 @@ def test_C_defaults_when_values_missing():
     assert req["dose_mg"] == pytest.approx(100.0)
 
 
+def test_C_route_and_template_are_sent():
+    req = to_request({"name": "X"}, 100, 24.0, route="oral")
+    assert req["route"] == "oral" and "template" not in req
+    req = to_request({"name": "X"}, 100, 24.0, route="iv", template="aciclovir")
+    assert req["route"] == "iv" and req["template"] == "aciclovir"
+    req = to_request({"name": "X"}, 100, 24.0)          # old callers: neither sent
+    assert "route" not in req and "template" not in req
+
+
+# ── H. Template files match what plumber.R expects ───────────────────────
+
+TEMPLATE_DIR = os.path.join(ENGINE_ROOT, "osp_service", "templates")
+
+
+@pytest.mark.parametrize("fname, must_contain", [
+    ("bodysim_iv.pkml",   ["BodySimDrug", "IV 100 mg 10 min", "Total Hepatic Clearance-BodySim",
+                           "Glomerular Filtration-BodySim-BodySimDrug"]),
+    ("bodysim_oral.pkml", ["BodySimDrug", "PO 100 mg", "Oral solution", "Total Hepatic Clearance-BodySim",
+                           "Glomerular Filtration-BodySim-BodySimDrug"]),
+])
+def test_H_template_file_has_the_names_plumber_uses(fname, must_contain):
+    path = os.path.join(TEMPLATE_DIR, fname)
+    assert os.path.exists(path), f"{fname} missing — rebuild with templates/build_templates.R"
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    for name in must_contain:
+        assert name in text, f"{fname} no longer contains '{name}' (template rebuilt with other names?)"
+    assert "TS-" not in text or "Renal Clearances" not in text, f"{fname} has tubular secretion"
+
+
 # ── G. Revert guard ──────────────────────────────────────────────────────
 
 REQUIRED_IN_PLUMBER = {
@@ -129,6 +159,11 @@ REQUIRED_IN_PLUMBER = {
     "hepatic body weight copy used": "|Body weight",
     "compound type set per pKa slot": "Compound type ",
     "clearance check in response": "clearance_check",
+    "template table (route -> template)": "TEMPLATES <- list(",
+    "oral template file": "bodysim_oral.pkml",
+    "IV template file": "bodysim_iv.pkml",
+    "oral dose path": "Events|PO 100 mg|Oral solution|Application_1|ProtocolSchemaItem|Dose",
+    "oral absorption reported": "absorbed_path_for",
 }
 
 

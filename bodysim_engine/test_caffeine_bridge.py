@@ -55,6 +55,21 @@ FOLD_LO, FOLD_HI = 0.5, 2.0   # industry-standard 2-fold acceptance window
 # alone currently produces (i.e. the generic default, gap included).
 
 
+def iv_clearance_check(client, profile, label):
+    """Same inputs given IV on BodySim's IV template: only IV can show
+    target-vs-achieved clearance. Not scored against the oral reference."""
+    result = client.simulate(drug=profile, dose_mg=DOSE_MG, route="iv", t_end_h=T_END_H)
+    cc = result.get("clearance_check", {})
+    print(f"\n--- {label} ---")
+    if result.get("status") != "success":
+        print(f"   [FAIL] Simulation error: {result.get('error')}")
+        return
+    print(f"   Template: {result.get('template')}  route: {result.get('route')}")
+    print(f"   Clearance check: target={cc.get('cl_target_l_h')} L/h  "
+          f"achieved={cc.get('cl_achieved_l_h')} L/h  "
+          f"ratio={cc.get('ratio_achieved_over_target')}")
+
+
 def run_simulation(client, profile, label):
     print(f"\n--- {label}: {DRUG_NAME} ---")
     print(f"   CLint={profile.get('CLint', float('nan')):.3f} L/h  "
@@ -91,10 +106,19 @@ def run_simulation(client, profile, label):
     print(f"     AUC  fold={auc_fold:.2f}  [{'PASS' if auc_pass else 'FAIL'}]")
     print(f"   OVERALL: {'PASS' if overall else 'FAIL'}")
 
+    print(f"   Template: {result.get('template')}  route: {result.get('route')}")
     cc = result.get("clearance_check", {})
-    print(f"   Clearance check: target={cc.get('cl_target_l_h')} L/h  "
-          f"achieved={cc.get('cl_achieved_l_h')} L/h  "
-          f"ratio={cc.get('ratio_achieved_over_target')}")
+    if result.get("route") == "iv":
+        print(f"   Clearance check: target={cc.get('cl_target_l_h')} L/h  "
+              f"achieved={cc.get('cl_achieved_l_h')} L/h  "
+              f"ratio={cc.get('ratio_achieved_over_target')}")
+    else:
+        print(f"   Clearance (oral): target={cc.get('cl_target_l_h')} L/h  "
+              f"apparent CL/F={cc.get('cl_over_f_l_h')} L/h  (equals CL only if F=1)")
+    ab = result.get("absorption") or {}
+    if ab:
+        print(f"   Absorption: fraction absorbed into gut wall = "
+              f"{ab.get('fraction_absorbed_into_mucosa')}")
     for w in result.get("warnings", []):
         print(f"   [BRIDGE] {w}")
     return overall
@@ -109,6 +133,7 @@ def main():
             **{k: v for k, v in REF.items() if k not in ("dose", "route", "cmax", "auc")},
         )
         pass_a = run_simulation(client, profile_a, "TEST A (calibrated)")
+        iv_clearance_check(client, profile_a, "TEST A inputs given IV (clearance check only, not scored)")
 
         # ── TEST B — admet.py alone, no overrides ────────────────────────
         if not pass_a:

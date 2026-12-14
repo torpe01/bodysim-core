@@ -43,7 +43,7 @@ ACICLOVIR_REF = {
     "p_eff":   5.5e-9,          # very low, hydrophilic drug [cm/s]
     "Rb":      0.81,             # blood:plasma ratio
     "dose":    250,              # mg IV
-    "route":   "oral",           # note: template is IV, route param noted for future
+    "route":   "iv",             # the Aciclovir template doses IV 250 mg over 10 min
     "cmax":    15.0,             # mg/L  (OSP template oral Aciclovir — to be calibrated)
     "auc":     15.0,             # mg/L·h (OSP template oral Aciclovir — to be calibrated)
 }
@@ -124,6 +124,11 @@ def run_tests():
             dose_mg = ref["dose"],
             route   = ref["route"],
             t_end_h = 24.0,
+            # Pin the legacy Aciclovir template: this test is the regression
+            # check for the bridge itself and its reference values (15/15)
+            # come from that template. BodySim's own IV/oral templates are
+            # exercised by test_caffeine_bridge.py.
+            template = "aciclovir",
         )
     except Exception as e:
         fail(f"simulate() raised an exception: {e}")
