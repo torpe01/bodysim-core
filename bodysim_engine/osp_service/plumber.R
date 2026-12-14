@@ -38,6 +38,52 @@ PLASMA_PATH   <- paste0(
 )
 DRUG_PREFIX   <- "Aciclovir|"
 
+# ── Simulation templates used by /simulate ───────────────────────────────────
+# The request picks one with "template" (explicit) or "route" ("iv"/"oral").
+# A request with neither keeps the original Aciclovir template, so older
+# callers behave exactly as before. Every path below was read from the real
+# template files (Aciclovir: /probe-compound; BodySim: build_templates.R).
+#   aciclovir  ospsuite's Aciclovir.pkml, IV 250 mg 10 min. Kept as the
+#              regression template for test_bridge.py (6/6).
+#   iv / oral  BodySim's own templates, built from templates/bodysim_template.json:
+#              generic "BodySimDrug", only hepatic clearance + GFR (no tubular
+#              secretion), same adult, 100 mg IV 10 min vs 100 mg oral solution.
+# osp_client.py sets BODYSIM_TEMPLATE_DIR to osp_service/templates.
+TEMPLATE_DIR <- Sys.getenv("BODYSIM_TEMPLATE_DIR", unset = "")
+if (!nzchar(TEMPLATE_DIR)) TEMPLATE_DIR <- file.path(getwd(), "osp_service", "templates")
+
+TEMPLATES <- list(
+  aciclovir = list(
+    file          = PKML_TEMPLATE,
+    drug          = "Aciclovir",
+    route         = "iv",
+    dose_path     = "Events|IV 250mg 10min|Application_1|ProtocolSchemaItem|Dose",
+    hep_proc      = "Aciclovir-Total Hepatic Clearance-Test",
+    gfr_frac_path = "Neighborhoods|Kidney_pls_Kidney_ur|Aciclovir|Glomerular Filtration-GFR-Aciclovir|GFR fraction",
+    ts_path       = "Neighborhoods|Kidney_pls_Kidney_ur|Aciclovir|Renal Clearances-TS-Aciclovir|Tubular secretion"
+  ),
+  iv = list(
+    file          = file.path(TEMPLATE_DIR, "bodysim_iv.pkml"),
+    drug          = "BodySimDrug",
+    route         = "iv",
+    dose_path     = "Events|IV 100 mg 10 min|Application_1|ProtocolSchemaItem|Dose",
+    hep_proc      = "BodySimDrug-Total Hepatic Clearance-BodySim",
+    gfr_frac_path = "Neighborhoods|Kidney_pls_Kidney_ur|BodySimDrug|Glomerular Filtration-BodySim-BodySimDrug|GFR fraction",
+    ts_path       = NA_character_
+  ),
+  oral = list(
+    file          = file.path(TEMPLATE_DIR, "bodysim_oral.pkml"),
+    drug          = "BodySimDrug",
+    route         = "oral",
+    dose_path     = "Events|PO 100 mg|Oral solution|Application_1|ProtocolSchemaItem|Dose",
+    hep_proc      = "BodySimDrug-Total Hepatic Clearance-BodySim",
+    gfr_frac_path = "Neighborhoods|Kidney_pls_Kidney_ur|BodySimDrug|Glomerular Filtration-BodySim-BodySimDrug|GFR fraction",
+    ts_path       = NA_character_
+  )
+)
+plasma_path_for <- function(drug) paste0("Organism|PeripheralVenousBlood|", drug, "|Plasma (Peripheral Venous Blood)")
+absorbed_path_for <- function(drug) paste0("Organism|Lumen|", drug, "|Fraction of oral drug mass absorbed into mucosa")
+
 # ── Null-coalescing operator ─────────────────────────────────────────────────
 `%||%` <- function(a, b) if (!is.null(a) && length(a) > 0) a else b
 
@@ -106,7 +152,11 @@ function() {
     status   = "ok",
     ospsuite = as.character(packageVersion("ospsuite")),
     plumber  = as.character(packageVersion("plumber")),
-    template = basename(PKML_TEMPLATE)
+    template = basename(PKML_TEMPLATE),
+    templates = lapply(TEMPLATES, function(t) list(
+      file   = jsonlite::unbox(basename(t$file)),
+      route  = jsonlite::unbox(t$route),
+      exists = jsonlite::unbox(file.exists(t$file))))
   )
 }
 
@@ -487,9 +537,36 @@ function(req, res) {
   ka_h        <- if (!is.null(body$ka_h))        as.numeric(body$ka_h)        else NA_real_
   f_oral      <- if (!is.null(body$f_oral))      as.numeric(body$f_oral)      else NA_real_
 
+  # ── Choose template: explicit "template", else "route", else legacy Aciclovir ──
+  route_req <- if (!is.null(body$route)) tolower(as.character(body$route)) else NA_character_
+  template_key <- if (!is.null(body$template)) tolower(as.character(body$template)) else
+                  if (!is.na(route_req)) route_req else "aciclovir"
+  if (!(template_key %in% names(TEMPLATES))) {
+    res$status <- 400L
+    return(list(status = jsonlite::unbox("error"), error = jsonlite::unbox(paste0(
+      "Unknown template/route '", template_key, "'. Use one of: ",
+      paste(names(TEMPLATES), collapse = ", ")))))
+  }
+  tpl <- TEMPLATES[[template_key]]
+  if (!file.exists(tpl$file)) {
+    res$status <- 500L
+    return(list(status = jsonlite::unbox("error"), error = jsonlite::unbox(paste0(
+      "Template file for '", template_key, "' not found: ", tpl$file,
+      " (is BODYSIM_TEMPLATE_DIR set? osp_client.py sets it)"))))
+  }
+  if (!is.na(route_req) && route_req != tpl$route) {
+    warnings_list[[length(warnings_list) + 1]] <- paste0(
+      "[TEMPLATE] route='", route_req, "' requested but template '", template_key,
+      "' doses by ", tpl$route, " — the template's route is what runs")
+  }
+  drug_prefix <- paste0(tpl$drug, "|")
+  plasma_path <- plasma_path_for(tpl$drug)
+  warnings_list[[length(warnings_list) + 1]] <- paste0(
+    "[TEMPLATE] using '", template_key, "' (", basename(tpl$file), ", route=", tpl$route, ")")
+
   # ── Load template (fresh copy each call) ──────────────────────────
   sim <- tryCatch(
-    loadSimulation(PKML_TEMPLATE, loadFromCache = FALSE),
+    loadSimulation(tpl$file, loadFromCache = FALSE),
     error = function(e) {
       res$status <- 500L
       return(list(error = paste("Failed to load template:", e$message)))
@@ -499,11 +576,11 @@ function(req, res) {
 
   # ── Apply physicochemical parameters (logp/fup/mw/peff/rb/pka) ─────
   param_paths <- c(
-    paste0(DRUG_PREFIX, "Lipophilicity"),
-    paste0(DRUG_PREFIX, "Fraction unbound (plasma, reference value)"),
-    paste0(DRUG_PREFIX, "Molecular weight"),
-    paste0(DRUG_PREFIX, "Specific intestinal permeability (transcellular)"),
-    paste0(DRUG_PREFIX, "Blood/Plasma concentration ratio")
+    paste0(drug_prefix, "Lipophilicity"),
+    paste0(drug_prefix, "Fraction unbound (plasma, reference value)"),
+    paste0(drug_prefix, "Molecular weight"),
+    paste0(drug_prefix, "Specific intestinal permeability (transcellular)"),
+    paste0(drug_prefix, "Blood/Plasma concentration ratio")
   )
   param_values <- c(
     logp, fup, mw_to_osp(mw), peff_to_osp(peff_cms), rb
@@ -566,20 +643,20 @@ function(req, res) {
       ion <- list(ct = c(0, 0, 0), pka = c(0, 0, 0))
     }
     for (i in 0:2) {
-      set_and_log(paste0(DRUG_PREFIX, "Compound type ", i), ion$ct[i + 1],  "IONISATION")
-      set_and_log(paste0(DRUG_PREFIX, "pKa value ", i),     ion$pka[i + 1], "IONISATION")
+      set_and_log(paste0(drug_prefix, "Compound type ", i), ion$ct[i + 1],  "IONISATION")
+      set_and_log(paste0(drug_prefix, "pKa value ", i),     ion$pka[i + 1], "IONISATION")
     }
     warnings_list[[length(warnings_list) + 1]] <- paste0(
       "[IONISATION] drug_type=", drug_type,
-      " -> PK-Sim sees acids=", read_val(paste0(DRUG_PREFIX, "pKa_Acids_Count")),
-      " (pKa ", read_val(paste0(DRUG_PREFIX, "pKa_Acid_0")), ")",
-      " bases=", read_val(paste0(DRUG_PREFIX, "pKa_Bases_Count")),
-      " (pKa ", read_val(paste0(DRUG_PREFIX, "pKa_Base_0")), ")")
+      " -> PK-Sim sees acids=", read_val(paste0(drug_prefix, "pKa_Acids_Count")),
+      " (pKa ", read_val(paste0(drug_prefix, "pKa_Acid_0")), ")",
+      " bases=", read_val(paste0(drug_prefix, "pKa_Bases_Count")),
+      " (pKa ", read_val(paste0(drug_prefix, "pKa_Base_0")), ")")
   } else {
     # Legacy path for callers that don't send drug_type (unchanged behaviour).
     setParameterValuesByPath(
       values = c(pka_acid, pka_base),
-      parameterPaths = paste0(DRUG_PREFIX, c("pKa value 0", "pKa value 1")),
+      parameterPaths = paste0(drug_prefix, c("pKa value 0", "pKa value 1")),
       simulation = sim)
     warnings_list[[length(warnings_list) + 1]] <- paste0(
       "[IONISATION] no drug_type in request — legacy pKa mapping used; ",
@@ -595,17 +672,12 @@ function(req, res) {
   # Setting all three to the same absolute value is what caused the
   # multi-million-fold blowup — DosePerBodyWeight in particular gets
   # multiplied internally by the organism's body weight. We now target
-  # ONLY the exact literal path, confirmed via diagnostics. This path is
-  # baked into the Aciclovir.pkml template itself (its only built-in
-  # dosing event is "IV 250mg 10min") and does not change based on the
-  # drug/dose being simulated — only the VALUE at this path changes.
-  #
-  # NOTE: this confirms the template's only application event is IV,
-  # not oral — sending route="oral" currently has no effect on how the
-  # dose is administered. Oral drugs (e.g. Caffeine) compared against
-  # oral clinical references will not be a fair comparison until a real
-  # oral application event is built. Tracked separately from this fix.
-  DOSE_PARAM_PATH <- "Events|IV 250mg 10min|Application_1|ProtocolSchemaItem|Dose"
+  # ONLY the exact literal path, confirmed via diagnostics. Each template
+  # has its own fixed dose path (see TEMPLATES at the top); only the VALUE
+  # at that path changes. Unit is kg in all three templates (checked).
+  # Route is chosen by template: Aciclovir and "iv" dose by IV infusion,
+  # "oral" doses an oral solution (Oral dosing step 2).
+  DOSE_PARAM_PATH <- tpl$dose_path   # per template (Aciclovir: IV 250mg 10min; BodySim: see TEMPLATES)
 
   dose_param <- tryCatch(getParameter(DOSE_PARAM_PATH, sim), error = function(e) NULL)
 
@@ -692,10 +764,10 @@ function(req, res) {
   #    GFR fraction 1 gives 4.97 L/h vs GFR*fup*60 = 5.54 L/h (0.90x).
   # Only applied when the caller sends the value, so test_bridge.py
   # (which sends neither) still runs the untouched template.
-  TS_PATH        <- "Neighborhoods|Kidney_pls_Kidney_ur|Aciclovir|Renal Clearances-TS-Aciclovir|Tubular secretion"
-  GFR_FRAC_PATH  <- "Neighborhoods|Kidney_pls_Kidney_ur|Aciclovir|Glomerular Filtration-GFR-Aciclovir|GFR fraction"
+  TS_PATH        <- tpl$ts_path         # NA for BodySim templates (no tubular secretion at all)
+  GFR_FRAC_PATH  <- tpl$gfr_frac_path
   GFR_PATH       <- "Organism|Kidney|GFR"
-  HEP_PROC       <- "Aciclovir-Total Hepatic Clearance-Test"
+  HEP_PROC       <- tpl$hep_proc
   PLASMA_CL_PATH <- paste0(HEP_PROC, "|Plasma clearance")
   SPEC_CL_PATH   <- paste0(HEP_PROC, "|Specific clearance")
 
@@ -704,7 +776,11 @@ function(req, res) {
 
   # Renal: CLrenal [L/h] = GFR [l/min] * 60 * fup * GFR_fraction
   if (!is.na(clrenal_l_h)) {
-    set_and_log(TS_PATH, 0, "RENAL")
+    if (!is.na(TS_PATH)) {
+      set_and_log(TS_PATH, 0, "RENAL")
+    } else {
+      warnings_list[[length(warnings_list) + 1]] <- "[RENAL] template has no tubular secretion process (nothing to switch off)"
+    }
     if (!is.na(gfr_l_min) && gfr_l_min > 0 && fup > 0) {
       gfr_fraction <- clrenal_l_h / (gfr_l_min * 60 * fup)
       set_and_log(GFR_FRAC_PATH, gfr_fraction, "RENAL")
@@ -760,7 +836,8 @@ function(req, res) {
   # ── Configure output ───────────────────────────────────────────────
   tryCatch({
     clearOutputs(sim)
-    addOutputs(quantitiesOrPaths = PLASMA_PATH, simulation = sim)
+    addOutputs(quantitiesOrPaths = plasma_path, simulation = sim)
+    if (tpl$route == "oral") addOutputs(quantitiesOrPaths = absorbed_path_for(tpl$drug), simulation = sim)
   }, error = function(e) {
     res$status <- 500L
     stop(paste("Output config error:", e$message))
@@ -777,7 +854,8 @@ function(req, res) {
 
   # ── Extract C(t) ───────────────────────────────────────────────────
   raw <- tryCatch(
-    getOutputValues(simulationResults = sim_results, quantitiesOrPaths = PLASMA_PATH),
+    getOutputValues(simulationResults = sim_results,
+                    quantitiesOrPaths = c(plasma_path, if (tpl$route == "oral") absorbed_path_for(tpl$drug))),
     error = function(e) {
       res$status <- 500L
       stop(paste("Result extraction failed:", e$message))
@@ -785,7 +863,7 @@ function(req, res) {
   )
 
   t_min  <- raw$data$Time
-  c_umol <- raw$data[[PLASMA_PATH]]
+  c_umol <- raw$data[[plasma_path]]
   t_h    <- min_to_h(t_min)
   c_mgl  <- umol_to_mgl(c_umol, mw)
 
@@ -795,22 +873,40 @@ function(req, res) {
   auc    <- trap_auc(t_h, c_mgl)
   t_half <- terminal_thalf(t_h, c_mgl)
 
-  # ── Clearance check: target vs achieved (valid because the event is IV) ──
+  # ── Clearance check ─────────────────────────────────────────────────
+  # Dose / AUCinf is the true clearance only for IV. For oral it is the
+  # APPARENT clearance CL/F (F = fraction reaching blood), so the
+  # target-vs-achieved ratio is reported for IV runs only.
   auc_inf <- if (!is.na(t_half)) auc + tail(c_mgl, 1) / (log(2) / t_half) else NA_real_
-  cl_achieved <- if (!is.na(auc_inf) && auc_inf > 0) dose_mg / auc_inf else NA_real_
+  cl_apparent <- if (!is.na(auc_inf) && auc_inf > 0) dose_mg / auc_inf else NA_real_
   cl_target <- sum(c(if (!is.na(clrenal_l_h)) clrenal_l_h, if (!is.na(cl_hepatic_l_h)) cl_hepatic_l_h))
+  is_iv <- tpl$route == "iv"
   clearance_check <- list(
+    route           = jsonlite::unbox(tpl$route),
     cl_target_l_h   = jsonlite::unbox(if (!is.na(clrenal_l_h) || !is.na(cl_hepatic_l_h)) cl_target else NA),
-    cl_achieved_l_h = jsonlite::unbox(if (!is.na(cl_achieved)) round(cl_achieved, 4) else NA),
+    cl_achieved_l_h = jsonlite::unbox(if (is_iv && !is.na(cl_apparent)) round(cl_apparent, 4) else NA),
+    cl_over_f_l_h   = jsonlite::unbox(if (!is_iv && !is.na(cl_apparent)) round(cl_apparent, 4) else NA),
     auc_inf_mg_l_h  = jsonlite::unbox(if (!is.na(auc_inf)) round(auc_inf, 4) else NA),
     ratio_achieved_over_target = jsonlite::unbox(
-      if (!is.na(cl_achieved) && cl_target > 0) round(cl_achieved / cl_target, 3) else NA)
+      if (is_iv && !is.na(cl_apparent) && cl_target > 0) round(cl_apparent / cl_target, 3) else NA)
   )
+
+  # ── Absorption (oral only): fraction of the dose absorbed into the gut wall ──
+  absorption <- NULL
+  if (tpl$route == "oral") {
+    fa <- tryCatch(tail(raw$data[[absorbed_path_for(tpl$drug)]], 1), error = function(e) NA_real_)
+    absorption <- list(
+      fraction_absorbed_into_mucosa = jsonlite::unbox(if (length(fa) == 1 && !is.na(fa)) round(fa, 4) else NA),
+      note = jsonlite::unbox("Absorbed into gut wall by end of simulation; not yet corrected for first-pass loss in gut/liver.")
+    )
+  }
 
   # ── Response ──────────────────────────────────────────────────────
   list(
     drug_name = jsonlite::unbox(drug_name),
     status    = jsonlite::unbox("success"),
+    template  = jsonlite::unbox(template_key),
+    route     = jsonlite::unbox(tpl$route),
     nca = list(
       cmax_mg_l  = jsonlite::unbox(round(cmax,   6)),
       tmax_h     = jsonlite::unbox(round(tmax,   3)),
@@ -818,6 +914,7 @@ function(req, res) {
       t_half_h   = if (!is.na(t_half)) jsonlite::unbox(round(t_half, 3)) else NULL
     ),
     clearance_check = clearance_check,
+    absorption = absorption,
     time_h    = round(t_h,   3),
     conc_mg_l = round(c_mgl, 8),
     warnings  = if (length(warnings_list) > 0) as.list(warnings_list) else list()

@@ -83,6 +83,9 @@ class OSPClient:
         dotnet_root = os.environ.get("DOTNET_ROOT", os.path.expanduser("~/.dotnet"))
         env["DOTNET_ROOT"] = dotnet_root
         env["PATH"]        = f"{dotnet_root}:{env.get('PATH', '')}"
+        # Tell plumber.R where BodySim's own IV / oral templates live
+        # (osp_service/templates next to plumber.R), whatever the cwd is.
+        env.setdefault("BODYSIM_TEMPLATE_DIR", str(self.script.parent / "templates"))
 
         log.info("Starting plumber.R service on port %d ...", self.port)
         self._proc = subprocess.Popen(
@@ -137,7 +140,9 @@ class OSPClient:
     # ── Parameter mapping ────────────────────────────────────────────────────
 
     @staticmethod
-    def _map_to_osp_params(drug: dict, dose_mg: float, t_end_h: float) -> dict:
+    def _map_to_osp_params(drug: dict, dose_mg: float, t_end_h: float,
+                           route: Optional[str] = None,
+                           template: Optional[str] = None) -> dict:
         """
         Translate an admet.py drug profile dict into the OSP bridge JSON schema.
 
@@ -215,6 +220,13 @@ class OSPClient:
             "dose_mg":   float(dose_mg),
             "t_end_h":   float(t_end_h),
         }
+        # route "iv" | "oral" selects BodySim's IV / oral template in
+        # plumber.R. template (optional) names one explicitly, e.g.
+        # "aciclovir" for the legacy regression template used by test_bridge.
+        if route is not None:
+            payload["route"] = str(route)
+        if template is not None:
+            payload["template"] = str(template)
         if clint_l_h is not None:
             payload["clint_l_h"] = float(clint_l_h)
             # PK-Sim's "Plasma clearance" input is an organ (hepatic plasma)
@@ -247,6 +259,7 @@ class OSPClient:
         dose_mg: float,
         route: str   = "oral",
         t_end_h: float = 24.0,
+        template: Optional[str] = None,
     ) -> dict:
         """
         Run a PBPK simulation via the OSP service.
@@ -255,8 +268,11 @@ class OSPClient:
         ----------
         drug     : drug profile dict from admet.py build_drug_profile()
         dose_mg  : administered dose [mg]
-        route    : "oral" or "iv"  (currently oral only — IV planned)
-        t_end_h  : simulation duration [hours]
+        route    : "oral" or "iv" — selects BodySim's oral (oral solution)
+                   or IV (10 min infusion) template in plumber.R
+        t_end_h  : simulation duration [hours] (templates currently run 24 h)
+        template : optional explicit template name. "aciclovir" = the
+                   legacy IV-only Aciclovir template (regression test).
 
         Returns
         -------
@@ -266,12 +282,17 @@ class OSPClient:
             nca         dict {cmax_mg_l, tmax_h, auc_mg_l_h, t_half_h}
             time_h      list[float]
             conc_mg_l   list[float]
+            template    str   which template ran
+            route       str   route of that template
+            clearance_check dict  (IV: target vs achieved; oral: CL/F)
+            absorption  dict  (oral only: fraction absorbed into gut wall)
             error       str  (only on failure)
         """
         if route not in ("oral", "iv"):
             raise ValueError(f"Unsupported route '{route}' — use 'oral' or 'iv'")
 
-        payload = self._map_to_osp_params(drug, dose_mg, t_end_h)
+        payload = self._map_to_osp_params(drug, dose_mg, t_end_h,
+                                          route=route, template=template)
 
         try:
             response = requests.post(
